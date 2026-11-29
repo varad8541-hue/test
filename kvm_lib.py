@@ -459,7 +459,6 @@ async def provision_vm(
         "--os-variant", variant,
         "--graphics", "none",
         "--console", "pty,target_type=serial",
-        "--boot", "kernel_args=console=ttyS0,115200n8",
         "--noautoconsole",
         "--import",
         "--wait", "0",
@@ -935,7 +934,6 @@ async def kvm_clone(source_vm: str, new_name: str, ram_gb: int, cpu: int,
         "--disk", dst_disk, "--disk", f"{iso},device=cdrom",
         "--network", f"network={LIBVIRT_NETWORK}", "--os-variant", variant,
         "--graphics", "none", "--console", "pty,target_type=serial",
-        "--boot", "kernel_args=console=ttyS0,115200n8",
         "--noautoconsole", "--import", "--wait", "0",
     ]
     rc, out, err = await _arun(cmd, timeout=300)
