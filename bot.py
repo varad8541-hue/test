@@ -646,7 +646,7 @@ def create_embed(title, description="", color=COLOR_PRIMARY):
     )
     embed.set_thumbnail(url=BOT_THUMBNAIL_URL)
     embed.set_footer(
-        text=f"Made by Hopingboyz • v{BOT_VERSION} • {datetime.now().strftime('%H:%M:%S')}",
+        text=f"Made by broken • v{BOT_VERSION} • {datetime.now().strftime('%H:%M:%S')}",
         icon_url=BOT_ICON_URL
     )
     embed.timestamp = datetime.now()
@@ -1403,7 +1403,7 @@ async def my_vps(ctx):
             inline=False
         )
 
-    embed.set_footer(text=f"Made by Hopingboyz • VPS Control Panel")
+    embed.set_footer(text=f"Made by broken • VPS Control Panel")
     embed.timestamp = ctx.message.created_at
 
     await ctx.send(embed=embed)
@@ -2395,12 +2395,12 @@ async def vps_list(ctx, node_id: int = 1):
             )
             chunk_text = "\n".join(chunk)
             add_field(page_embed, "📋 **VPS List**", f"```{chunk_text}```", False)
-            page_embed.set_footer(text=f"Made by Hopingboyz • {len(vps_info)} VPS shown")
+            page_embed.set_footer(text=f"Made by broken • {len(vps_info)} VPS shown")
             await ctx.send(embed=page_embed)
     else:
         add_field(embed, "📋 **VPS List**", "No deployments yet. Launch one! 🚀", False)
 
-    embed.set_footer(text=f"Made by Hopingboyz • Total: {len(vps_info)} VPS")
+    embed.set_footer(text=f"Made by broken • Total: {len(vps_info)} VPS")
     await ctx.send(embed=embed)
 
 @bot.command(name='list-all')
@@ -3225,7 +3225,7 @@ async def system_status(ctx):
     add_field(embed, "🏥 System Health", health_status, False)
     
     # Footer with current time
-    embed.set_footer(text=f"Made by Hopingboyz • System Status • Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+    embed.set_footer(text=f"Made by broken • System Status • Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
                     icon_url=BOT_ICON_URL)
     
     await ctx.send(embed=embed)
@@ -3463,7 +3463,7 @@ async def user_info(ctx, user: discord.Member):
             inline=False
         )
 
-    embed.set_footer(text="Made by Hopingboyz • User Resource Dashboard")
+    embed.set_footer(text="Made by broken • User Resource Dashboard")
     embed.timestamp = ctx.message.created_at
 
     await ctx.send(embed=embed)
@@ -3617,7 +3617,7 @@ async def server_stats(ctx):
         inline=True
     )
 
-    embed.set_footer(text="Made by Hopingboyz • Real-Time Monitoring")
+    embed.set_footer(text="Made by broken • Real-Time Monitoring")
     embed.timestamp = ctx.message.created_at
 
     await ctx.send(embed=embed)
@@ -3659,7 +3659,7 @@ async def vps_info(ctx, container_name: str = None):
         for idx, chunk in enumerate(chunks, 1):
             embed = create_embed(f"🖥️ All VPS (Part {idx}/{len(chunks)})", f"Complete list of all VPS deployments with expiration status", 0x2ecc71)
             add_field(embed, "VPS Inventory", chunk, False)
-            embed.set_footer(text=f"Made by Hopingboyz • VPS Information System")
+            embed.set_footer(text=f"Made by broken • VPS Information System")
             await ctx.send(embed=embed)
     else:
         found_vps = None
@@ -3767,7 +3767,7 @@ async def vps_info(ctx, container_name: str = None):
         # OS information
         add_field(embed, "🐧 Operating System", f"`{found_vps.get('os_version', 'ubuntu:22.04')}`", True)
         
-        embed.set_footer(text=f"Made by Hopingboyz • VPS Information System • Container: {container_name}")
+        embed.set_footer(text=f"Made by broken • VPS Information System • Container: {container_name}")
         await ctx.send(embed=embed)
 
 @bot.command(name='restart-vps')
@@ -4184,7 +4184,7 @@ async def vps_password(ctx, container_name: str = None):
             embed = create_embed(f"🔐 VPS Root Passwords (Part {idx}/{len(chunks)})", "Root passwords for all VPS", 0xff6b6b)
             add_field(embed, "Passwords", chunk, False)
             add_field(embed, "⚠️ Security Notice", "These passwords are sensitive. Do not share them publicly.", False)
-            embed.set_footer(text=f"Made by Hopingboyz • Password Management")
+            embed.set_footer(text=f"Made by broken • Password Management")
             await ctx.send(embed=embed)
     else:
         # Show password for specific VPS
@@ -4213,7 +4213,7 @@ async def vps_password(ctx, container_name: str = None):
             add_field(embed, "🔐 Password", f"`{password}`", False)
             add_field(embed, "Usage", f"SSH as `root` with this password", False)
         
-        embed.set_footer(text=f"Made by Hopingboyz • Password Information")
+        embed.set_footer(text=f"Made by broken • Password Information")
         await ctx.send(embed=embed)
 
 @bot.command(name='suspend-vps')
@@ -4742,7 +4742,7 @@ async def quick_help(ctx):
             f"• `{PREFIX}serverstats` - System overview\n"
             f"• `{PREFIX}suspend-vps <vm> <reason>` - Suspend VPS", False)
     
-    embed.set_footer(text=f"Made by Hopingboyz • Use {PREFIX}help for complete command list")
+    embed.set_footer(text=f"Made by broken • Use {PREFIX}help for complete command list")
     await ctx.send(embed=embed)
 
 @bot.command(name='help-search')
@@ -4797,7 +4797,7 @@ async def help_search(ctx, *, search_term: str = None):
     if len(matches) > 15:
         add_field(embed, "Note", f"Showing 15 of {len(matches)} matches. Try a more specific search.", False)
     
-    embed.set_footer(text=f"Made by Hopingboyz • Use {PREFIX}help for complete list")
+    embed.set_footer(text=f"Made by broken • Use {PREFIX}help for complete list")
     await ctx.send(embed=embed)    
 
 @bot.command(name='node')
