@@ -1209,6 +1209,12 @@ async def on_ready():
     logger.info(f"Loaded {total} VPS records from database.")
     await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name=f"{BOT_NAME} VPS Manager"))
     logger.info(f"{BOT_NAME} Bot is ready!")
+    # Ensure host networking for VM internet access (IP forwarding + NAT masquerade)
+    try:
+        await kvm_lib.ensure_host_networking()
+        logger.info("Host networking configured for VM internet access.")
+    except Exception as e:
+        logger.warning(f"Could not configure host networking: {e}")
     # Start auto-save background task (only once)
     if not hasattr(bot, '_auto_save_started'):
         bot._auto_save_started = True

@@ -328,7 +328,22 @@ config:
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-# ─── Provisioning ───────────────────────────────────────────────────────────
+# ─── Host networking for VM internet access ──────────────────────────────────
+async def ensure_host_networking() -> None:
+    """Enable IP forwarding and NAT masquerading so VMs on the libvirt default
+    NAT network can reach the internet (for apt, cloud-init, etc.)."""
+    # Enable IP forwarding at runtime
+    await _arun(["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=10)
+    # iptables NAT masquerade for the libvirt default network (192.168.122.0/24)
+    await _arun(["iptables", "-t", "nat", "-A", "POSTROUTING",
+                 "-s", "192.168.122.0/24", "!", "-d", "192.168.122.0/24",
+                 "-j", "MASQUERADE"], timeout=10)
+    # Allow forwarding through virbr0
+    await _arun(["iptables", "-A", "FORWARD",
+                 "-o", "virbr0", "-i", "192.168.122.0/24", "-j", "ACCEPT"], timeout=10)
+    await _arun(["iptables", "-A", "FORWARD",
+                 "-i", "virbr0", "-o", "eth0", "-j", "ACCEPT"], timeout=10)
+
 async def provision_vm(
     vm_name: str,
     ram_gb: int,
@@ -352,6 +367,9 @@ async def provision_vm(
     Returns a dict with: name, ip, ssh_key, password (raw, for DM only),
     ram, cpu, disk, os_key, state.
     """
+    # Ensure the host can route VM traffic to the internet
+    await ensure_host_networking()
+
     ok, err_msg = validate_vm_name(vm_name)
     if not ok:
         return {"ok": False, "error": err_msg}
