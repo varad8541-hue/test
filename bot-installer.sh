@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ============================================================
-#       INCUS / LXD / LXC VPS BOT V8 INSTALLER
+#       KVM / QEMU + LIBVIRT VPS BOT INSTALLER (V8)
 #                    MADE BY EVILSAAD
 # ============================================================
 
@@ -26,7 +26,7 @@ cat << "EOF"
 
           VPS HOSTING BOT V8 INSTALLER
 
-             INCUS | LXD | LXC SUPPORTED
+             KVM | QEMU | LIBVIRT SUPPORTED
 
                   MADE BY EVILSAAD
 
@@ -59,38 +59,17 @@ cd /root/test || exit 1
 
 python3 -m venv /root/test/venv || exit 1
 /root/test/venv/bin/pip install --upgrade pip || exit 1
-/root/test/venv/bin/pip install discord.py python-dotenv PyNaCl davey || exit 1
+/root/test/venv/bin/pip install discord.py python-dotenv PyNaCl || exit 1
 
-# CHOOSE CONTAINER ENGINE
-echo -e "${YELLOW}[4/7] Select container engine...${NC}"
-echo -e "${CYAN}"
-echo "1. Incus"
-echo "2. LXD (Snap)"
-echo "3. Skip"
-echo -e "${NC}"
+# INSTALL KVM / LIBVIRT STACK
+echo -e "${YELLOW}[4/7] Installing KVM / libvirt / virt-install...${NC}"
+apt install -y qemu-kvm libvirt-daemon-system libvirt-clients virtinst cloud-image-utils iptables openssh-client openssh-server || exit 1
+systemctl enable --now libvirtd 2>/dev/null || systemctl enable --now libvirtd.service 2>/dev/null || true
 
-read -rp "Enter choice [1-3]: " ENGINE
-
-case "$ENGINE" in
-    1)
-        echo -e "${YELLOW}Installing Incus...${NC}"
-        apt install -y incus || exit 1
-        systemctl enable --now incus
-        ;;
-    2)
-        echo -e "${YELLOW}Installing LXD...${NC}"
-        apt install -y snapd || exit 1
-        snap install lxd || exit 1
-        echo -e "${YELLOW}Run 'lxd init' to configure LXD storage and networking.${NC}"
-        ;;
-    3)
-        echo "Skipping container engine."
-        ;;
-    *)
-        echo -e "${RED}Invalid choice.${NC}"
-        exit 1
-        ;;
-esac
+# Ensure the libvirt default NAT network is active (VMs get DHCP IPs here)
+virsh net-autostart default 2>/dev/null || true
+virsh net-start default 2>/dev/null || true
+echo -e "${GREEN}[OK] libvirt default NAT network started.${NC}"
 
 # BOT FILE CHECK
 echo -e "${YELLOW}[5/7] Checking bot files...${NC}"
@@ -116,8 +95,8 @@ echo -e "${YELLOW}[7/7] Creating systemd service...${NC}"
 cat > /etc/systemd/system/bot.service <<'EOF'
 [Unit]
 Description=EVILSAAD VPS Discord Bot V8
-After=network-online.target
-Wants=network-online.target
+After=network-online.target libvirtd.service
+Wants=network-online.target libvirtd.service
 
 [Service]
 Type=simple
