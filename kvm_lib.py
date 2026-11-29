@@ -449,7 +449,7 @@ async def provision_vm(
         return {"ok": False, "error": f"Failed to copy cloud image: {err.strip() or out.strip()}"}
     # Resize the disk to the requested size
     rc, out, err = await _arun(
-        ["qemu-img", "resize", disk, f"{disk_gb}G"],
+        ["qemu-img", "resize", "--shrink", disk, f"{disk_gb}G"],
         timeout=300,
     )
     if rc != 0:
@@ -878,7 +878,7 @@ async def resize_disk(vm_name: str, disk_gb: int) -> Tuple[bool, str]:
     disk = disk_path(vm_name)
     if not os.path.exists(disk):
         return False, f"Disk image not found: {disk}"
-    rc, out, err = await _arun(["qemu-img", "resize", disk, f"{disk_gb}G"], timeout=120)
+    rc, out, err = await _arun(["qemu-img", "resize", "--shrink", disk, f"{disk_gb}G"], timeout=120)
     if rc != 0:
         return False, err.strip() or out.strip() or f"qemu-img resize failed (rc={rc})"
     return True, f"disk resized to {disk_gb}GB"
@@ -917,7 +917,7 @@ async def kvm_clone(source_vm: str, new_name: str, ram_gb: int, cpu: int,
     if rc != 0:
         return {"ok": False, "error": f"Failed to copy source disk: {err.strip() or out.strip()}"}
     # Resize the cloned disk to the requested size
-    rc, out, err = await _arun(["qemu-img", "resize", dst_disk, f"{disk_gb}G"], timeout=300)
+    rc, out, err = await _arun(["qemu-img", "resize", "--shrink", dst_disk, f"{disk_gb}G"], timeout=300)
     if rc != 0:
         return {"ok": False, "error": f"qemu-img resize failed: {err.strip() or out.strip()}"}
 
