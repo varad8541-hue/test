@@ -59,7 +59,7 @@ cd /root/test || exit 1
 
 python3 -m venv /root/test/venv || exit 1
 /root/test/venv/bin/pip install --upgrade pip || exit 1
-/root/test/venv/bin/pip install discord.py python-dotenv PyNaCl || exit 1
+/root/test/venv/bin/pip install discord.py python-dotenv PyNaCl requests || exit 1
 
 # INSTALL KVM / LIBVIRT STACK
 echo -e "${YELLOW}[4/7] Installing KVM / libvirt / virt-install...${NC}"

@@ -28,7 +28,7 @@ cd "$BOT_DIR"
 echo "==> Creating Python venv and installing deps"
 python3 -m venv "$VENV"
 "$VENV/bin/pip" install --upgrade pip
-"$VENV/bin/pip" install discord.py python-dotenv PyNaCl
+"$VENV/bin/pip" install discord.py python-dotenv PyNaCl requests
 
 echo "==> Configure .env (edit this file with your token and admin IDs)"
 if [ ! -f "$BOT_DIR/.env" ]; then
