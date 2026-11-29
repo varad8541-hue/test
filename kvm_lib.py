@@ -291,6 +291,10 @@ runcmd:
   - sed -i 's/^[# ]*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
   - sed -i 's/^[# ]*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
   - systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || true
+  - systemctl enable serial-getty@ttyS0.service 2>/dev/null || true
+  - systemctl start serial-getty@ttyS0.service 2>/dev/null || true
+  - echo 'nameserver 8.8.8.8' > /etc/resolv.conf 2>/dev/null || true
+  - echo 'nameserver 8.8.4.4' >> /etc/resolv.conf 2>/dev/null || true
 """
 
         meta_data = f"""instance-id: {vm_name}
@@ -455,6 +459,7 @@ async def provision_vm(
         "--os-variant", variant,
         "--graphics", "none",
         "--console", "pty,target_type=serial",
+        "--boot", "kernel_args=console=ttyS0,115200n8",
         "--noautoconsole",
         "--import",
         "--wait", "0",
@@ -930,6 +935,7 @@ async def kvm_clone(source_vm: str, new_name: str, ram_gb: int, cpu: int,
         "--disk", dst_disk, "--disk", f"{iso},device=cdrom",
         "--network", f"network={LIBVIRT_NETWORK}", "--os-variant", variant,
         "--graphics", "none", "--console", "pty,target_type=serial",
+        "--boot", "kernel_args=console=ttyS0,115200n8",
         "--noautoconsole", "--import", "--wait", "0",
     ]
     rc, out, err = await _arun(cmd, timeout=300)
