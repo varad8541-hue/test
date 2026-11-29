@@ -400,7 +400,7 @@ async def provision_vm(
         "--ram", str(ram_mb),
         "--vcpus", str(cpu),
         "--disk", disk,
-        "--disk", iso, ",device=cdrom",
+        "--disk", f"{iso},device=cdrom",
         "--network", f"network={LIBVIRT_NETWORK}",
         "--os-variant", variant,
         "--graphics", "none",
@@ -785,7 +785,7 @@ async def kvm_clone(source_vm: str, new_name: str, ram_gb: int, cpu: int,
     ram_mb = ram_gb * 1024
     cmd = [
         "virt-install", "--name", new_name, "--ram", str(ram_mb), "--vcpus", str(cpu),
-        "--disk", dst_disk, "--disk", iso, ",device=cdrom",
+        "--disk", dst_disk, "--disk", f"{iso},device=cdrom",
         "--network", f"network={LIBVIRT_NETWORK}", "--os-variant", variant,
         "--graphics", "none", "--console", "pty,target_type=serial",
         "--noautoconsole", "--import", "--wait", "0",
