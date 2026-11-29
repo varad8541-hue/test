@@ -285,6 +285,8 @@ users:
 ssh_pwauth: true
 disable_root: false
 disable_root_opts: false
+nameservers:
+  address: [8.8.8.8, 8.8.4.4]
 runcmd:
   - sed -i 's/^[# ]*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
   - sed -i 's/^[# ]*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
@@ -305,6 +307,7 @@ config:
     name: eth0
     subnets:
       - type: dhcp
+        gateway: 192.168.122.1
     mac_address: auto
 """
 
@@ -329,20 +332,42 @@ config:
         shutil.rmtree(work, ignore_errors=True)
 
 # ─── Host networking for VM internet access ──────────────────────────────────
+def _detect_host_interface() -> str:
+    """Auto-detect the host's default gateway interface (not eth0 hardcoded)."""
+    try:
+        with open("/proc/net/route") as f:
+            for line in f:
+                parts = line.strip().split()
+                # destination 00000000 = default gateway, flags 0003 = UP+GATEWAY
+                if len(parts) >= 3 and parts[1] == "00000000" and parts[3] == "0003":
+                    return parts[0]
+    except OSError:
+        pass
+    return "eth0"  # fallback
+
+
 async def ensure_host_networking() -> None:
     """Enable IP forwarding and NAT masquerading so VMs on the libvirt default
     NAT network can reach the internet (for apt, cloud-init, etc.)."""
+    host_iface = _detect_host_interface()
+
     # Enable IP forwarding at runtime
     await _arun(["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=10)
+
     # iptables NAT masquerade for the libvirt default network (192.168.122.0/24)
     await _arun(["iptables", "-t", "nat", "-A", "POSTROUTING",
                  "-s", "192.168.122.0/24", "!", "-d", "192.168.122.0/24",
                  "-j", "MASQUERADE"], timeout=10)
-    # Allow forwarding through virbr0
+
+    # Allow forwarding through virbr0 (both directions)
     await _arun(["iptables", "-A", "FORWARD",
-                 "-o", "virbr0", "-i", "192.168.122.0/24", "-j", "ACCEPT"], timeout=10)
+                 "-o", "virbr0", "-j", "ACCEPT"], timeout=10)
     await _arun(["iptables", "-A", "FORWARD",
-                 "-i", "virbr0", "-o", "eth0", "-j", "ACCEPT"], timeout=10)
+                 "-i", "virbr0", "-j", "ACCEPT"], timeout=10)
+
+    # Allow forwarding from virbr0 to the host's external interface
+    await _arun(["iptables", "-A", "FORWARD",
+                 "-i", "virbr0", "-o", host_iface, "-j", "ACCEPT"], timeout=10)
 
 async def provision_vm(
     vm_name: str,
