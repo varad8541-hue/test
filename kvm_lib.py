@@ -436,16 +436,24 @@ async def provision_vm(
     if not ok:
         return {"ok": False, "error": err or "Failed to build cloud-init ISO."}
 
-    # Create the VM disk from the cached cloud image.
+    # Create the VM disk from the cached cloud image (simple copy + resize,
+    # more reliable than qemu-img backing files with --import).
     disk = disk_path(vm_name)
     if os.path.exists(disk):
         os.remove(disk)
     rc, out, err = await _arun(
-        ["qemu-img", "create", "-f", "qcow2", "-b", img_path, "-F", "qcow2", disk, f"{disk_gb}G"],
+        ["cp", img_path, disk],
         timeout=300,
     )
     if rc != 0:
-        return {"ok": False, "error": f"qemu-img disk creation failed: {err.strip() or out.strip()}"}
+        return {"ok": False, "error": f"Failed to copy cloud image: {err.strip() or out.strip()}"}
+    # Resize the disk to the requested size
+    rc, out, err = await _arun(
+        ["qemu-img", "resize", disk, f"{disk_gb}G"],
+        timeout=300,
+    )
+    if rc != 0:
+        return {"ok": False, "error": f"qemu-img resize failed: {err.strip() or out.strip()}"}
 
     ram_mb = ram_gb * 1024
     cmd = [
@@ -900,11 +908,18 @@ async def kvm_clone(source_vm: str, new_name: str, ram_gb: int, cpu: int,
         await stop_vm(source_vm, force=True)
 
     dst_disk = disk_path(new_name)
-    rc, out, err = await _arun(["qemu-img", "create", "-f", "qcow2", "-b", src_disk, "-F", "qcow2", dst_disk, f"{disk_gb}G"], timeout=300)
+    if os.path.exists(dst_disk):
+        os.remove(dst_disk)
+    # Copy source disk (more reliable than qemu-img backing file with --import)
+    rc, out, err = await _arun(["cp", src_disk, dst_disk], timeout=300)
     if was_running:
         await start_vm(source_vm)
     if rc != 0:
-        return {"ok": False, "error": f"qemu-img clone failed: {err.strip() or out.strip()}"}
+        return {"ok": False, "error": f"Failed to copy source disk: {err.strip() or out.strip()}"}
+    # Resize the cloned disk to the requested size
+    rc, out, err = await _arun(["qemu-img", "resize", dst_disk, f"{disk_gb}G"], timeout=300)
+    if rc != 0:
+        return {"ok": False, "error": f"qemu-img resize failed: {err.strip() or out.strip()}"}
 
     # Build a fresh cloud-init ISO on top of the cloned disk.
     label, _url, variant = OS_IMAGES.get(os_key, OS_IMAGES[DEFAULT_OS_KEY])
