@@ -80,14 +80,60 @@ if [ ! -f /root/test/bot.py ]; then
     exit 1
 fi
 
-# ENV FILE
+# ENV FILE (interactive)
 echo -e "${YELLOW}[6/7] Configuring .env...${NC}"
+echo ""
 
-if [ ! -f /root/test/.env ]; then
-    touch /root/test/.env
-    echo -e "${YELLOW}Edit /root/test/.env now. Add your bot configuration.${NC}"
-    nano /root/test/.env
-fi
+read -rp "Discord Bot Token: " DISCORD_TOKEN
+read -rp "Bot Name [SKYYY VPS - KVM]: " BOT_NAME
+BOT_NAME=${BOT_NAME:-SKYYY VPS - KVM}
+read -rp "Command Prefix [!]: " PREFIX
+PREFIX=${PREFIX:-!}
+read -rp "Host IP [127.0.0.1]: " YOUR_SERVER_IP
+YOUR_SERVER_IP=${YOUR_SERVER_IP:-127.0.0.1}
+read -rp "Main Admin Discord ID: " MAIN_ADMIN_ID
+read -rp "VPS User Role ID [SET_USER_ROLE]: " VPS_USER_ROLE_ID
+VPS_USER_ROLE_ID=${VPS_USER_ROLE_ID:-SET_USER_ROLE}
+read -rp "Deploy Role ID [SET_USER_ROLE]: " DEPLOY_ROLE_ID
+DEPLOY_ROLE_ID=${DEPLOY_ROLE_ID:-SET_USER_ROLE}
+read -rp "Deploy RAM in GB [2]: " DEPLOY_RAM
+DEPLOY_RAM=${DEPLOY_RAM:-2}
+read -rp "Deploy CPU cores [2]: " DEPLOY_CPU
+DEPLOY_CPU=${DEPLOY_CPU:-2}
+read -rp "Deploy Disk in GB [20]: " DEPLOY_DISK
+DEPLOY_DISK=${DEPLOY_DISK:-20}
+read -rp "VPS Deploy Limit per user [2]: " VPS_DEPLOY_LIMIT
+VPS_DEPLOY_LIMIT=${VPS_DEPLOY_LIMIT:-2}
+read -rp "Global Deploy Slot Cap [50]: " DEPLOY_SLOT
+DEPLOY_SLOT=${DEPLOY_SLOT:-50}
+
+cat > /root/test/.env <<EOF
+# ========================================================================
+#                              KVM VPS BOT (V8)
+# ========================================================================
+
+DISCORD_TOKEN=${DISCORD_TOKEN}
+BOT_NAME=${BOT_NAME}
+PREFIX=${PREFIX}
+YOUR_SERVER_IP=${YOUR_SERVER_IP}
+MAIN_ADMIN_ID=${MAIN_ADMIN_ID}
+VPS_USER_ROLE_ID=${VPS_USER_ROLE_ID}
+DEFAULT_STORAGE_POOL=default
+BOT_VERSION=KVM-1.0
+BOT_DEVELOPER=COOLBOY69
+BOT_THUMBNAIL_URL=https://cdn.discordapp.com/attachments/1562007172861136957/1576261350349344991/91e4c8e855c098b819ceb26befa11b46.webp?ex=6b0c4747&is=6b0af5c7&hm=e9afa6ddb3c527d4b0c78a8b9a89254827534e2b08f5503b781670d99c5b55e2&
+BOT_ICON_URL=https://cdn.discordapp.com/attachments/1562007172861136957/1576261350349344991/91e4c8e855c098b819ceb26befa11b46.webp?ex=6b0c4747&is=6b0af5c7&hm=e9afa6ddb3c527d4b0c78a8b9a89254827534e2b08f5503b781670d99c5b55e2&
+DEFAULT_VPS_EXPIRATION_DAYS=30
+EXPIRATION_WARNING_DAYS=1
+
+DEPLOY_ROLE_ID=${DEPLOY_ROLE_ID}
+DEPLOY_RAM=${DEPLOY_RAM}
+DEPLOY_CPU=${DEPLOY_CPU}
+DEPLOY_DISK=${DEPLOY_DISK}
+DEPLOY_SLOT=${DEPLOY_SLOT}
+VPS_DEPLOY_LIMIT=${VPS_DEPLOY_LIMIT}
+EOF
+echo -e "${GREEN}[OK] .env written.${NC}"
 
 # SYSTEMD SERVICE
 echo -e "${YELLOW}[7/7] Creating systemd service...${NC}"
