@@ -295,10 +295,17 @@ runcmd:
 local-hostname: {hostname}
 """
 
-        network_config = """version: 2
-ethernets:
-  eth0:
-    dhcp4: true
+        # Network config: use version 1 format (more compatible across cloud images).
+        # eth0 is the typical interface for libvirt default NAT; most Debian/Ubuntu
+        # cloud images already have DHCP on their primary interface by default,
+        # so this mainly ensures cloud-init applies it cleanly.
+        network_config = """version: 1
+config:
+  - type: physical
+    name: eth0
+    subnets:
+      - type: dhcp
+    mac_address: auto
 """
 
         with open(os.path.join(work, "user-data"), "w") as f:
@@ -442,23 +449,88 @@ async def provision_vm(
         "state": "running",
     }
 
-async def _poll_vm_ip(vm_name: str, retries: int = 45, interval: int = 2) -> Optional[str]:
-    """Poll virsh domifaddr until an IPv4 lease appears."""
+async def _poll_vm_ip(vm_name: str, retries: int = 60, interval: int = 2) -> Optional[str]:
+    """Poll for the VM's DHCP-assigned IP using multiple detection methods.
+
+    Methods tried (in order):
+      1. virsh domifaddr --source lease   (dnsmasq leases via libvirt)
+      2. virsh net-dhcp-leases default    (libvirt network lease file)
+      3. Parse dnsmasq lease file directly (/var/lib/libvirt/dnsmasq/default.leases)
+      4. virsh domifaddr --source agent   (QEMU guest agent, if installed)
+    """
+    lease_file = "/var/lib/libvirt/dnsmasq/default.leases"
+
     for i in range(retries):
+        # Method 1: virsh domifaddr --source lease
         rc, out, _ = await _arun(["virsh", "-c", _uri(), "domifaddr", vm_name, "--source", "lease"], timeout=20)
         if rc == 0:
-            # Parsing example line:
-            # eth0   ipv4   192.168.122.45/24   yes   lifetime 1234
-            for line in out.splitlines():
-                parts = line.split()
-                if len(parts) >= 3 and parts[1] == "ipv4":
-                    cidr = parts[2]
-                    ip = cidr.split("/")[0]
-                    if ip and not ip.startswith("127."):
-                        logger.info("VM %s IP: %s", vm_name, ip)
-                        return ip
+            ip = _parse_domifaddr(out)
+            if ip:
+                logger.info("VM %s IP (domifaddr lease): %s", vm_name, ip)
+                return ip
+
+        # Method 2: virsh net-dhcp-leases default
+        rc, out, _ = await _arun(["virsh", "-c", _uri(), "net-dhcp-leases", "default"], timeout=20)
+        if rc == 0:
+            ip = _parse_net_dhcp_leases(out, vm_name)
+            if ip:
+                logger.info("VM %s IP (net-dhcp-leases): %s", vm_name, ip)
+                return ip
+
+        # Method 3: Parse dnsmasq lease file directly
+        if os.path.exists(lease_file):
+            try:
+                with open(lease_file) as f:
+                    for line in f:
+                        parts = line.split()
+                        # dnsmasq lease format: timestamp mac ip hostname clientid
+                        if len(parts) >= 4 and vm_name.replace("-", "") in parts[3].replace("-", ""):
+                            ip = parts[2]
+                            if ip and not ip.startswith("127."):
+                                logger.info("VM %s IP (dnsmasq file): %s", vm_name, ip)
+                                return ip
+            except OSError:
+                pass
+
+        # Method 4: virsh domifaddr --source agent (guest agent)
+        rc, out, _ = await _arun(["virsh", "-c", _uri(), "domifaddr", vm_name, "--source", "agent"], timeout=20)
+        if rc == 0:
+            ip = _parse_domifaddr(out)
+            if ip:
+                logger.info("VM %s IP (domifaddr agent): %s", vm_name, ip)
+                return ip
+
         await asyncio.sleep(interval)
+
     logger.warning("VM %s never reported a DHCP lease within %ds", vm_name, retries * interval)
+    return None
+
+
+def _parse_domifaddr(output: str) -> Optional[str]:
+    """Parse an IPv4 address from `virsh domifaddr` output."""
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "ipv4":
+            cidr = parts[2]
+            ip = cidr.split("/")[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    return None
+
+
+def _parse_net_dhcp_leases(output: str, vm_name: str) -> Optional[str]:
+    """Parse an IPv4 address from `virsh net-dhcp-leases` output."""
+    for line in output.splitlines():
+        parts = line.split()
+        # Format: Expiry MAC address  Protocol  Hostname   Client ID/DUID
+        # Example: 2026-11-29 05:10:23.546000   52:54:00:xx:xx:xx   IPv4   vps-user-1   01:...
+        if len(parts) >= 5:
+            hostname = parts[4]
+            if vm_name.replace("-", "") in hostname.replace("-", ""):
+                # Find the IP (could be in parts[3] or nearby)
+                for p in parts:
+                    if p.count(".") == 3 and not p.startswith("127."):
+                        return p
     return None
 
 # ─── Lifecycle ──────────────────────────────────────────────────────────────
@@ -573,15 +645,42 @@ async def vm_stats(vm_name: str) -> Dict[str, object]:
     return result
 
 async def vm_ip(vm_name: str) -> Optional[str]:
+    """Get the VM's IP using multiple detection methods (single attempt each)."""
+    # Method 1: virsh domifaddr --source lease
     rc, out, _ = await _arun(["virsh", "-c", _uri(), "domifaddr", vm_name, "--source", "lease"], timeout=20)
-    if rc != 0:
-        return None
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[1] == "ipv4":
-            ip = parts[2].split("/")[0]
-            if ip and not ip.startswith("127."):
-                return ip
+    if rc == 0:
+        ip = _parse_domifaddr(out)
+        if ip:
+            return ip
+
+    # Method 2: virsh net-dhcp-leases default
+    rc, out, _ = await _arun(["virsh", "-c", _uri(), "net-dhcp-leases", "default"], timeout=20)
+    if rc == 0:
+        ip = _parse_net_dhcp_leases(out, vm_name)
+        if ip:
+            return ip
+
+    # Method 3: Parse dnsmasq lease file directly
+    lease_file = "/var/lib/libvirt/dnsmasq/default.leases"
+    if os.path.exists(lease_file):
+        try:
+            with open(lease_file) as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 4 and vm_name.replace("-", "") in parts[3].replace("-", ""):
+                        ip = parts[2]
+                        if ip and not ip.startswith("127."):
+                            return ip
+        except OSError:
+            pass
+
+    # Method 4: virsh domifaddr --source agent
+    rc, out, _ = await _arun(["virsh", "-c", _uri(), "domifaddr", vm_name, "--source", "agent"], timeout=20)
+    if rc == 0:
+        ip = _parse_domifaddr(out)
+        if ip:
+            return ip
+
     return None
 
 # ─── SSH into VM (admin commands only) ──────────────────────────────────────
