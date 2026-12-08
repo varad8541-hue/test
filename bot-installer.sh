@@ -18,7 +18,7 @@ mkdir -p /root/test
 cd /root/test
 python3 -m venv /root/test/venv
 /root/test/venv/bin/pip install --upgrade pip
-/root/test/venv/bin/pip install discord.py python-dotenv PyNaCl davey
+/root/test/venv/bin/pip install discord.py python-dotenv PyNaCl davey requests
 
 install_incus() {
     if [ -r /etc/os-release ]; then
