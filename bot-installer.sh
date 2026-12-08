@@ -56,6 +56,12 @@ EOF
     fi
 
     systemctl enable --now incus
+
+    storage_pool=$(/root/test/venv/bin/python -c 'from dotenv import dotenv_values; print(dotenv_values("/root/test/.env").get("DEFAULT_STORAGE_POOL") or "default")')
+    if ! incus storage show "$storage_pool" >/dev/null 2>&1; then
+        echo "Creating Incus storage pool: $storage_pool"
+        incus storage create "$storage_pool" dir
+    fi
 }
 
 echo "[4/8] Creating and configuring /root/test/.env..."
