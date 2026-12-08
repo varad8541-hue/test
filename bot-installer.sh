@@ -33,8 +33,16 @@ case "$ENGINE" in
         ;;
     2)
         apt install -y snapd
-        snap install lxd
-        echo "Configure LXD storage and networking with: lxd init"
+        if snap install lxd; then
+            echo "Configure LXD storage and networking with: lxd init"
+        else
+            echo "LXD Snap installation failed; installing Incus from Debian packages instead."
+            apt install -y incus || {
+                echo "Could not install Incus fallback. Update snapd or select Incus on a supported system."
+                exit 1
+            }
+            systemctl enable --now incus
+        fi
         ;;
     3)
         echo "Skipping container engine installation."
