@@ -20,6 +20,44 @@ python3 -m venv /root/test/venv
 /root/test/venv/bin/pip install --upgrade pip
 /root/test/venv/bin/pip install discord.py python-dotenv PyNaCl davey
 
+install_incus() {
+    if [ -r /etc/os-release ]; then
+        . /etc/os-release
+    fi
+
+    if [ "${ID:-}" = "debian" ] && [ "${VERSION_CODENAME:-}" = "bookworm" ]; then
+        apt install -y ca-certificates curl gnupg
+        local key_file
+        key_file=$(mktemp)
+        curl -fsSL https://pkgs.zabbly.com/key.asc -o "$key_file"
+        local fingerprint
+        fingerprint=$(gpg --show-keys --with-colons "$key_file" | awk -F: '$1 == "fpr" {print toupper($10); exit}')
+        if [ "$fingerprint" != "4EFC590696CB15B87C73A3AD82CC8797C838DCFD" ]; then
+            rm -f "$key_file"
+            echo "Incus repository signing-key fingerprint did not match."
+            return 1
+        fi
+
+        install -d -m 0755 /etc/apt/keyrings
+        install -m 0644 "$key_file" /etc/apt/keyrings/zabbly.asc
+        rm -f "$key_file"
+        cat > /etc/apt/sources.list.d/zabbly-incus-lts-7.0.sources <<EOF
+Types: deb
+URIs: https://pkgs.zabbly.com/incus/lts-7.0
+Suites: ${VERSION_CODENAME}
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/zabbly.asc
+EOF
+        apt-get update
+        apt-get install -y incus
+    else
+        apt install -y incus
+    fi
+
+    systemctl enable --now incus
+}
+
 echo "[4/7] Select container engine:"
 echo "1) Incus"
 echo "2) LXD (Snap)"
@@ -28,8 +66,7 @@ read -rp "Choice [1-3]: " ENGINE
 
 case "$ENGINE" in
     1)
-        apt install -y incus
-        systemctl enable --now incus
+        install_incus || exit 1
         ;;
     2)
         apt install -y snapd
@@ -37,11 +74,10 @@ case "$ENGINE" in
             echo "Configure LXD storage and networking with: lxd init"
         else
             echo "LXD Snap installation failed; installing Incus from Debian packages instead."
-            apt install -y incus || {
-                echo "Could not install Incus fallback. Update snapd or select Incus on a supported system."
+            install_incus || {
+                echo "Could not install Incus fallback. Check the apt output and Debian release."
                 exit 1
             }
-            systemctl enable --now incus
         fi
         ;;
     3)
