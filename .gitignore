@@ -1,0 +1,12 @@
+# Local credentials and configuration
+.env
+env
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+
+# Runtime data and logs
+*.log
+vps.db
+vps.db-*

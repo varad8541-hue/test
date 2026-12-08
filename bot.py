@@ -18,32 +18,28 @@ import string
 import secrets
 from dotenv import load_dotenv
 
-# ─── KVM / libvirt provisioning engine ─────────────────────────────────────
-try:
-    import kvm_lib
-    from kvm_lib import (
-        IMAGES_DIR, ISO_DIR, LIBVIRT_NETWORK, SSH_USER, VM_PREFIX,
-        vm_safe_name, validate_vm_name, detect_binaries, ensure_dirs,
-        disk_path, iso_path, vm_exists, list_vms, async_vm_state,
-        host_total_ram_mb, host_free_disk_gb, host_cpu_cores,
-        validate_resources, ensure_image, ensure_ssh_keypair,
-        build_cloud_init_iso, provision_vm, start_vm, stop_vm,
-        restart_vm, delete_vm, vm_stats, vm_ip, ssh_exec,
-        set_memory, set_vcpus, resize_disk, kvm_clone,
-        list_port_forwards,
-        OS_IMAGES, DEFAULT_OS_KEY,
-    )
-except ImportError as _e:
-    import logging as _logging_tmp
-    _logging_tmp.getLogger("root").error("kvm_lib.py not found or failed to import: %s", _e)
-    raise
-
 # Load environment variables from .env file
 load_dotenv()
-# ─── KVM / libvirt runtime ───────────────────────────────────────────────────
-# Binary availability is validated by kvm_lib.detect_binaries(); the host must
-# have virt-install, virsh, qemu-img, cloud-localds, ssh and openssl installed.
-KVM_BINARIES_OK = True  # validated at runtime before provisioning
+# ─── Container runtime auto-detection ────────────────────────────────────────
+def detect_lxc_binary() -> str:
+    for candidate in ("incus", "lxc", "lxc-fs"):
+        if shutil.which(candidate):
+            return candidate
+    return "lxc"
+
+def detect_lxd_binary() -> str:
+    for candidate in ("incus", "lxd"):
+        if shutil.which(candidate):
+            return candidate
+    return "lxd"
+
+LXC_CMD: str = detect_lxc_binary()
+LXD_CMD: str = detect_lxd_binary()
+
+import logging as _logging_tmp
+_logging_tmp.getLogger("root").info(f"[Runtime] Container CLI : '{LXC_CMD}'")
+_logging_tmp.getLogger("root").info(f"[Runtime] Daemon    CLI : '{LXD_CMD}'")
+del _logging_tmp
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Load environment variables
@@ -110,15 +106,14 @@ systemctl restart ssh 2>/dev/null || service ssh restart 2>/dev/null || /etc/ini
 """
 
 # OS Options for VPS Creation and Reinstall
-# Values are kvm_lib OS_IMAGE keys (Debian/Ubuntu cloud images provisioned via cloud-init).
 OS_OPTIONS = [
+    {"label": "Ubuntu 20.04 LTS", "value": "images:ubuntu/20.04"},
     {"label": "Ubuntu 22.04 LTS", "value": "images:ubuntu/22.04"},
     {"label": "Ubuntu 24.04 LTS", "value": "images:ubuntu/24.04"},
+    {"label": "Debian 10 (Buster)", "value": "images:debian/10"},
+    {"label": "Debian 11 (Bullseye)", "value": "images:debian/11"},
     {"label": "Debian 12 (Bookworm)", "value": "images:debian/12"},
     {"label": "Debian 13 (Trixie)", "value": "images:debian/13"},
-    {"label": "Debian 11 (Bullseye)", "value": "images:debian/11"},
-    {"label": "Ubuntu 20.04 LTS", "value": "images:ubuntu/20.04"},
-    {"label": "Debian 10 (Buster)", "value": "images:debian/10"},
 ]
 
 # Configure logging to file and console
@@ -415,22 +410,19 @@ async def create_port_forward(user_id: str, container: str, vps_port: int, node_
     host_port = get_available_host_port(node_id)
     if not host_port:
         return None
-    # Resolve the VM's current DHCP lease IP on the libvirt NAT network.
-    ip = await vm_ip(container)
-    if not ip:
-        logger.warning(f"No DHCP lease for {container}; cannot port-forward yet.")
+    try:
+        await execute_lxc(container, f"config device add {container} tcp_proxy_{host_port} proxy listen=tcp:0.0.0.0:{host_port} connect=tcp:127.0.0.1:{vps_port}", node_id=node_id)
+        await execute_lxc(container, f"config device add {container} udp_proxy_{host_port} proxy listen=udp:0.0.0.0:{host_port} connect=udp:127.0.0.1:{vps_port}", node_id=node_id)
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute('INSERT INTO port_forwards (user_id, vps_container, vps_port, host_port, created_at) VALUES (?, ?, ?, ?, ?)',
+                    (user_id, container, vps_port, host_port, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+        return host_port
+    except Exception as e:
+        logger.error(f"Failed to create port forward: {e}")
         return None
-    ok, msg = await kvm_lib.add_port_forward(container, ip, vps_port, host_port)
-    if not ok:
-        logger.error(f"Failed to add port forward for {container}: {msg}")
-        return None
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute('INSERT INTO port_forwards (user_id, vps_container, vps_port, host_port, created_at) VALUES (?, ?, ?, ?, ?)',
-                (user_id, container, vps_port, host_port, datetime.now().isoformat()))
-    conn.commit()
-    conn.close()
-    return host_port
 
 async def remove_port_forward(forward_id: int, is_admin: bool = False) -> tuple[bool, Optional[str]]:
     conn = get_db()
@@ -441,11 +433,10 @@ async def remove_port_forward(forward_id: int, is_admin: bool = False) -> tuple[
         conn.close()
         return False, None
     user_id, container, host_port = row
+    node_id = find_node_id_for_container(container)
     try:
-        ok, _ = await kvm_lib.remove_port_forward(host_port)
-        if not ok:
-            conn.close()
-            return False, None
+        await execute_lxc(container, f"config device remove {container} tcp_proxy_{host_port}", node_id=node_id)
+        await execute_lxc(container, f"config device remove {container} udp_proxy_{host_port}", node_id=node_id)
         cur.execute('DELETE FROM port_forwards WHERE id = ?', (forward_id,))
         conn.commit()
         conn.close()
@@ -464,11 +455,8 @@ def get_user_forwards(user_id: str) -> List[Dict]:
     return [dict(row) for row in rows]
 
 async def recreate_port_forwards(container_name: str) -> int:
+    node_id = find_node_id_for_container(container_name)
     readded_count = 0
-    ip = await vm_ip(container_name)
-    if not ip:
-        logger.warning(f"No DHCP lease for {container_name}; cannot recreate port forwards.")
-        return 0
     conn = get_db()
     cur = conn.cursor()
     cur.execute('SELECT vps_port, host_port FROM port_forwards WHERE vps_container = ?', (container_name,))
@@ -477,12 +465,10 @@ async def recreate_port_forwards(container_name: str) -> int:
         vps_port = row['vps_port']
         host_port = row['host_port']
         try:
-            ok, _ = await kvm_lib.add_port_forward(container_name, ip, vps_port, host_port)
-            if ok:
-                logger.info(f"Re-added port forward {host_port}->{vps_port} for {container_name}")
-                readded_count += 1
-            else:
-                logger.error(f"Failed to re-add port forward {host_port}->{vps_port} for {container_name}")
+            await execute_lxc(container_name, f"config device add {container_name} tcp_proxy_{host_port} proxy listen=tcp:0.0.0.0:{host_port} connect=tcp:127.0.0.1:{vps_port}", node_id=node_id)
+            await execute_lxc(container_name, f"config device add {container_name} udp_proxy_{host_port} proxy listen=udp:0.0.0.0:{host_port} connect=udp:127.0.0.1:{vps_port}", node_id=node_id)
+            logger.info(f"Re-added port forward {host_port}->{vps_port} for {container_name}")
+            readded_count += 1
         except Exception as e:
             logger.error(f"Failed to re-add port forward {host_port}->{vps_port} for {container_name}: {e}")
     conn.close()
@@ -564,8 +550,10 @@ intents.message_content = True
 intents.members = True
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 
-# Resource monitoring settings (logging only)
+# Resource monitoring settings
 resource_monitor_active = True
+CRYPTO_CPU_THRESHOLD = float(os.getenv("CRYPTO_CPU_THRESHOLD", "70"))
+CRYPTO_RAM_THRESHOLD = float(os.getenv("CRYPTO_RAM_THRESHOLD", "70"))
 
 # ═══════════════════════════════════════════════════════════════════════════
 # MODERN UI/UX SYSTEM - Beautiful Discord Embeds
@@ -601,10 +589,19 @@ def generate_strong_password(length=16):
 
 def sanitize_username_for_container(username: str) -> str:
     """
-    Sanitize a name for KVM VM naming.
-    Delegates to kvm_lib.vm_safe_name for host-safe validation.
+    Sanitize username for LXC container naming.
+    LXC only allows alphanumeric and hyphen characters.
+    Replace underscores, spaces, and other invalid chars with hyphens.
     """
-    return vm_safe_name(username)
+    # Replace underscores and spaces with hyphens
+    sanitized = username.replace('_', '-').replace(' ', '-')
+    # Remove any character that's not alphanumeric or hyphen
+    sanitized = ''.join(c for c in sanitized if c.isalnum() or c == '-')
+    # Ensure it doesn't start or end with hyphen (LXC requirement)
+    sanitized = sanitized.strip('-').lower()
+    # Limit length to avoid issues (LXC container names have limits)
+    sanitized = sanitized[:30]
+    return sanitized
 
 def get_vps_password(container_name):
     """Get password from VPS data"""
@@ -625,9 +622,68 @@ def set_vps_password(container_name, password):
     return False
 
 async def configure_ssh(container_name, node_id, password):
-    """SSH is provisioned via cloud-init at VM creation; kept as a no-op shim."""
-    set_vps_password(container_name, password)
-    return True, password
+    """Configure SSH on VPS and set root password"""
+    try:
+        # Install openssh-server first
+        await execute_lxc(container_name,
+            f"exec {container_name} -- bash -c "
+            f"'apt-get update -qq -y && apt-get install -y openssh-server openssh-client && mkdir -p /var/run/sshd'",
+            node_id=node_id, timeout=180)
+        logger.info(f"OpenSSH installed on {container_name}")
+
+        # Write SSH config
+        ssh_config = (
+            "Port 22\n"
+            "AddressFamily any\n"
+            "ListenAddress 0.0.0.0\n"
+            "ListenAddress ::\n"
+            "PasswordAuthentication yes\n"
+            "PubkeyAuthentication yes\n"
+            "PermitRootLogin yes\n"
+            "PermitEmptyPasswords no\n"
+            "ChallengeResponseAuthentication no\n"
+            "UsePAM yes\n"
+            "MaxAuthTries 6\n"
+            "MaxSessions 10\n"
+            "SyslogFacility AUTH\n"
+            "LogLevel INFO\n"
+            "X11Forwarding yes\n"
+            "X11DisplayOffset 10\n"
+            "PrintMotd no\n"
+            "PrintLastLog yes\n"
+            "TCPKeepAlive yes\n"
+            "PermitUserEnvironment no\n"
+            "Subsystem sftp /usr/lib/openssh/sftp-server\n"
+        )
+        await execute_lxc(container_name,
+            f"exec {container_name} -- bash -c \"cat > /etc/ssh/sshd_config << 'SSHEOF'\n{ssh_config}SSHEOF\"",
+            node_id=node_id)
+        logger.info(f"SSH config written on {container_name}")
+
+        # Set root password
+        await execute_lxc(container_name,
+            f"exec {container_name} -- bash -c \"echo 'root:{password}' | chpasswd\"",
+            node_id=node_id)
+        logger.info(f"Root password set for {container_name}")
+
+        # Restart SSH
+        restart_cmd = (
+            "systemctl restart ssh 2>/dev/null || "
+            "systemctl restart sshd 2>/dev/null || "
+            "service ssh restart 2>/dev/null || "
+            "/etc/init.d/ssh restart 2>/dev/null || true"
+        )
+        await execute_lxc(container_name,
+            f"exec {container_name} -- bash -c '{restart_cmd}'",
+            node_id=node_id)
+        logger.info(f"SSH restarted on {container_name}")
+
+        # Store password
+        set_vps_password(container_name, password)
+        return True, password
+    except Exception as e:
+        logger.error(f"Failed to configure SSH for {container_name}: {e}")
+        return False, str(e)
 
 def truncate_text(text, max_length=1024):
     if not text:
@@ -646,7 +702,7 @@ def create_embed(title, description="", color=COLOR_PRIMARY):
     )
     embed.set_thumbnail(url=BOT_THUMBNAIL_URL)
     embed.set_footer(
-        text=f"Made by broken • v{BOT_VERSION} • {datetime.now().strftime('%H:%M:%S')}",
+        text=f"Made by Hopingboyz • v{BOT_VERSION} • {datetime.now().strftime('%H:%M:%S')}",
         icon_url=BOT_ICON_URL
     )
     embed.timestamp = datetime.now()
@@ -740,109 +796,139 @@ def is_main_admin():
         raise commands.CheckFailure("Only the main admin can use this command.")
     return commands.check(predicate)
 
-# KVM command execution (libvirt / virt-install / qemu-img).
-# Replaces the KVM executor. Only the local host is supported (single Debian
-# node); node_id is accepted for signature compatibility but ignored.
+# LXC command execution with multi-node support
 async def execute_lxc(container_name: str, command: str, timeout=120, node_id: Optional[int] = None):
-    """Dispatch legacy LXC-style command strings to KVM/libvirt operations.
+    if node_id is None:
+        node_id = find_node_id_for_container(container_name)
+    node = get_node(node_id)
 
-    Supported commands:
-      start <vm> | stop <vm> | restart <vm> | delete <vm> [--force]
-      list                                            -> list all VMs
-      storage list | profile list                     -> compatibility stubs
-      config set <vm> limits.memory <mb>MB            -> set_memory
-      config set <vm> limits.cpu <n>                  -> set_vcpus
-      config device set <vm> root size=<gb>GB         -> resize_disk
-      exec <vm> -- bash -c "<cmd>"                    -> ssh_exec into VM
-    """
-    parts = shlex.split(command)
-    if not parts:
-        return True
-    op = parts[0]
+    if not node:
+        raise Exception(f"Node {node_id} not found")
 
-    def _vm() -> str:
-        return parts[1] if len(parts) > 1 else container_name
+    full_command = f"{LXC_CMD} {command}"   # ← was: "lxc {command}"
 
-    if op == "start":
-        ok, msg = await start_vm(_vm())
-        if ok:
-            return True
-        raise Exception(f"KVM start failed: {msg}")
-    if op == "stop":
-        ok, msg = await stop_vm(_vm(), force=True)
-        if ok:
-            return True
-        raise Exception(f"KVM stop failed: {msg}")
-    if op == "restart":
-        ok, msg = await restart_vm(_vm())
-        if ok:
-            return True
-        raise Exception(f"KVM restart failed: {msg}")
-    if op == "delete":
-        ok, msg = await delete_vm(_vm())
-        if ok:
-            return True
-        raise Exception(f"KVM delete failed: {msg}")
-    if op == "list":
-        vms = list_vms()
-        return "\n".join(v["name"] for v in vms) if vms else True
-    if op in ("storage", "profile") and len(parts) > 1 and parts[1] == "list":
-        return "default\n"
-    if op == "config" and parts[1] == "set" and len(parts) >= 5:
-        vm = parts[2]
-        if parts[3] == "limits.memory":
-            try:
-                mb = int(parts[4].replace("MB", ""))
-            except ValueError:
-                raise Exception(f"Invalid memory value: {parts[4]}")
-            ok, msg = await set_memory(vm, mb)
-            if ok:
-                return True
-            raise Exception(f"KVM set_memory failed: {msg}")
-        if parts[3] == "limits.cpu":
-            try:
-                cpu = int(parts[4])
-            except ValueError:
-                raise Exception(f"Invalid cpu value: {parts[4]}")
-            ok, msg = await set_vcpus(vm, cpu)
-            if ok:
-                return True
-            raise Exception(f"KVM set_vcpus failed: {msg}")
-        raise Exception(f"Unsupported config set: {command}")
-    if op == "config" and parts[1] == "device" and parts[2] == "set" and len(parts) >= 6:
-        # config device set <vm> root size=<gb>GB
-        vm = parts[3]
-        size_arg = parts[5]
+    if node['is_local']:
         try:
-            gb = int(size_arg.split("=", 1)[1].replace("GB", ""))
-        except (ValueError, IndexError):
-            raise Exception(f"Invalid disk size: {size_arg}")
-        ok, msg = await resize_disk(vm, gb)
-        if ok:
-            return True
-        raise Exception(f"KVM resize_disk failed: {msg}")
-    if op == "exec" and len(parts) >= 6 and parts[2] == "--" and parts[3] == "bash" and parts[4] == "-c":
-        vm = parts[1]
-        cmd = parts[5]
-        rc, out, err = await ssh_exec(vm, cmd, timeout=timeout)
-        if rc != 0:
-            raise Exception(f"SSH exec failed on {vm}: {err.strip() or out.strip()}")
-        return out.strip()
-    raise Exception(f"Unsupported KVM command: {command}")
+            cmd = shlex.split(full_command)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise asyncio.TimeoutError(f"Command timed out after {timeout} seconds")
 
+            if proc.returncode != 0:
+                error = stderr.decode().strip() if stderr else "Command failed with no error output"
+                raise Exception(f"Local LXC command failed: {error}\nCommand: {full_command}")
+            return stdout.decode().strip() if stdout else True
+        except asyncio.TimeoutError as te:
+            logger.error(f"LXC command timed out: {full_command} - {str(te)}")
+            raise
+        except Exception as e:
+            logger.error(f"LXC Error: {full_command} - {str(e)}")
+            raise
+    else:
+        url = f"{node['url']}/api/execute"
+        data = {"command": full_command}
+        params = {"api_key": node["api_key"]}
+        try:
+            response = requests.post(url, json=data, params=params, timeout=timeout)
+            if response.status_code != 200:
+                error_msg = f"HTTP {response.status_code}"
+                try:
+                    error_detail = response.json()
+                    if 'detail' in error_detail:
+                        error_msg = error_detail['detail']
+                    elif 'error' in error_detail:
+                        error_msg = error_detail['error']
+                    elif 'stderr' in error_detail:
+                        error_msg = error_detail['stderr']
+                except:
+                    pass
+                raise Exception(f"Remote execution failed on {node['name']}: {error_msg}\nCommand: {full_command}")
+            res = response.json()
+            if res.get("returncode", 1) != 0:
+                stderr = res.get("stderr", "Command failed")
+                raise Exception(f"Remote LXC command failed on {node['name']}: {stderr}\nCommand: {full_command}")
+            return res.get("stdout", True)
+        except requests.exceptions.ConnectionError:
+            raise Exception(f"Node {node['name']} is unreachable (network error).")
+        except requests.exceptions.Timeout:
+            raise Exception(f"Remote execution timed out on {node['name']} (timeout after {timeout}s)")
+        except requests.exceptions.RequestException as e:
+            raise Exception(f"Remote execution failed on {node['name']}: {str(e)}")
+        except Exception as e:
+            logger.error(f"Unexpected error executing command on node {node['name']}: {str(e)}")
+            raise
 
-
-# Apply LXC config — no-op for KVM (full virtualization needs no nesting config).
+# Apply LXC config
 async def apply_lxc_config(container_name: str, node_id: int):
-    logger.info(f"KVM: apply_lxc_config is a no-op for {container_name}.")
+    try:
+        await execute_lxc(container_name, f"config set {container_name} security.nesting true", node_id=node_id)
+        await execute_lxc(container_name, f"config set {container_name} security.privileged true", node_id=node_id)
+        await execute_lxc(container_name, f"config set {container_name} security.syscalls.intercept.mknod true", node_id=node_id)
+        await execute_lxc(container_name, f"config set {container_name} security.syscalls.intercept.setxattr true", node_id=node_id)
+        await execute_lxc(container_name, f"config set {container_name} linux.kernel_modules overlay,loop,nf_nat,ip_tables,ip6_tables,br_netfilter", node_id=node_id)
+        raw_lxc_config = (
+            "lxc.apparmor.profile = unconfined\n"
+            "lxc.apparmor.allow_nesting = 1\n"
+            "lxc.apparmor.allow_incomplete = 1\n"
+            "\n"
+            "lxc.cap.drop =\n"
+            "lxc.cgroup.devices.allow = a\n"
+            "lxc.cgroup2.devices.allow = a\n"
+            "\n"
+            "lxc.mount.auto = proc:rw sys:rw cgroup:rw shmounts:rw\n"
+        )
+        node = get_node(node_id)
+        if node and node['is_local']:
+            proc = await asyncio.create_subprocess_exec(
+                LXC_CMD, "config", "set", container_name, "raw.lxc", "-",  # ← was: "lxc"
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(input=raw_lxc_config.encode()), timeout=30
+            )
+            if proc.returncode != 0:
+                raise Exception(f"Failed to set raw.lxc: {stderr.decode().strip()}")
+        else:
+            escaped = raw_lxc_config.replace("\n", "\\n")
+            await execute_lxc(
+                container_name,
+                f"config set {container_name} raw.lxc {escaped!r}",
+                node_id=node_id,
+            )
+        logger.info(f"LXC permissions applied to {container_name} on node {node_id}")
+    except Exception as e:
+        logger.error(f"Failed to apply LXC config to {container_name}: {e}")
 
-
-
-# Apply internal permissions — no-op for KVM.
+# Apply internal permissions
 async def apply_internal_permissions(container_name: str, node_id: int):
-    logger.info(f"KVM: apply_internal_permissions is a no-op for {container_name}.")
-
-
+    try:
+        await asyncio.sleep(5)
+        commands = [
+            "mkdir -p /etc/sysctl.d/",
+            "echo 'net.ipv4.ip_unprivileged_port_start=0' > /etc/sysctl.d/99-custom.conf",
+            "echo 'net.ipv4.ping_group_range=0 2147483647' >> /etc/sysctl.d/99-custom.conf",
+            "echo 'fs.inotify.max_user_watches=524288' >> /etc/sysctl.d/99-custom.conf",
+            "echo 'kernel.unprivileged_userns_clone=1' >> /etc/sysctl.d/99-custom.conf",
+            "sysctl -p /etc/sysctl.d/99-custom.conf || true"
+        ]
+        for cmd in commands:
+            try:
+                await execute_lxc(container_name, f"exec {container_name} -- bash -c \"{cmd}\"", node_id=node_id)
+            except Exception as cmd_error:
+                logger.warning(f"Command failed in {container_name}: {cmd} - {cmd_error}")
+        logger.info(f"Internal permissions applied to {container_name}")
+    except Exception as e:
+        logger.error(f"Failed to apply internal permissions to {container_name}: {e}")
 
 # Get or create VPS role
 async def get_or_create_vps_role(guild):
@@ -1096,18 +1182,57 @@ def resource_monitor():
             
             nodes = get_nodes()
             for node in nodes:
-                # Only monitor LOCAL nodes - skip remote nodes to avoid "No route to host" errors
+                # Host-level stats are informational; per-VPS stats below drive suspension.
                 if node['is_local']:
                     stats = asyncio.run(get_host_stats(node['id']))
                     cpu = stats['cpu']
                     ram = stats['ram']
                     logger.info(f"Node {node['name']}: CPU {cpu:.1f}%, RAM {ram:.1f}%")
                     if cpu > CPU_THRESHOLD or ram > RAM_THRESHOLD:
-                        logger.warning(f"Node {node['name']} exceeded thresholds (CPU: {CPU_THRESHOLD}%, RAM: {RAM_THRESHOLD}%). Manual intervention required.")
-                else:
-                    # Remote nodes - skip monitoring to avoid connection errors
-                    logger.debug(f"Skipping remote node {node['name']} - remote nodes monitored on-demand only")
-            
+                        logger.warning(f"Node {node['name']} exceeded host thresholds (CPU: {CPU_THRESHOLD}%, RAM: {RAM_THRESHOLD}%).")
+
+            # Automatically stop and suspend VPS instances whose own CPU usage reaches the threshold.
+            for user_id, vps_list in list(vps_data.items()):
+                for vps in list(vps_list):
+                    if (vps.get('status') != 'running' or vps.get('suspended', False)
+                            or vps.get('whitelisted', False)):
+                        continue
+                    container = vps.get('container_name')
+                    node_id = vps.get('node_id', 1)
+                    try:
+                        stats = asyncio.run(get_container_stats(container, node_id))
+                        cpu = float(stats.get('cpu', 0.0))
+                        ram_stats = stats.get('ram', 0.0)
+                        ram = float(ram_stats.get('pct', 0.0) if isinstance(ram_stats, dict) else ram_stats)
+                        if cpu < CRYPTO_CPU_THRESHOLD and ram < CRYPTO_RAM_THRESHOLD:
+                            continue
+                        reason = (f"Automatic high resource suspension: VPS CPU {cpu:.1f}% "
+                                  f"(threshold: {CRYPTO_CPU_THRESHOLD:.1f}%), RAM {ram:.1f}% "
+                                  f"(threshold: {CRYPTO_RAM_THRESHOLD:.1f}%)")
+                        asyncio.run(execute_lxc(container, f"stop {container}", node_id=node_id))
+                        vps['status'] = 'stopped'
+                        vps['suspended'] = True
+                        vps.setdefault('suspension_history', []).append({
+                            'time': datetime.now().isoformat(),
+                            'reason': reason,
+                            'by': 'CPU Usage Monitor'
+                        })
+                        save_vps_data_immediate()
+                        logger.warning(f"Suspended {container}: {reason}")
+                        try:
+                            owner = asyncio.run(bot.fetch_user(int(user_id)))
+                            notice = create_warning_embed(
+                                'VPS Auto-Suspended',
+                                f"Your VPS `{container}` was stopped and suspended for high resource usage.\n"
+                                f"**CPU:** {cpu:.1f}% (limit: {CRYPTO_CPU_THRESHOLD:.1f}%)\n"
+                                f"**RAM:** {ram:.1f}% (limit: {CRYPTO_RAM_THRESHOLD:.1f}%)\n"
+                                "Contact an administrator to review it.")
+                            asyncio.run(owner.send(embed=notice))
+                        except Exception as dm_error:
+                            logger.warning(f"Could not notify VPS owner {user_id}: {dm_error}")
+                    except Exception as e:
+                        logger.error(f"CPU monitor failed for VPS {container}: {e}")
+
             time.sleep(60)
         except Exception as e:
             logger.error(f"Error in resource monitor: {e}")
@@ -1119,45 +1244,227 @@ monitor_thread.start()
 
 # Container stats with multi-node
 async def get_container_stats(container_name: str, node_id: Optional[int] = None) -> Dict:
-    """KVM stats via kvm_lib.vm_stats (libvirt). node_id ignored (local host)."""
-    return await vm_stats(container_name)
+    if node_id is None:
+        node_id = find_node_id_for_container(container_name)
+    node = get_node(node_id)
+    if node['is_local']:
+        status = await get_container_status_local(container_name)
+        cpu = await get_container_cpu_pct_local(container_name)
+        ram = await get_container_ram_local(container_name)
+        disk = await get_container_disk_local(container_name)
+        uptime = await get_container_uptime_local(container_name)
+        return {"status": status, "cpu": cpu, "ram": ram, "disk": disk, "uptime": uptime}
+    else:
+        # Remote node - handle unreachable nodes gracefully without spamming logs
+        url = f"{node['url']}/api/get_container_stats"
+        data = {"container": container_name}
+        params = {"api_key": node["api_key"]}
+        try:
+            response = requests.post(url, json=data, params=params, timeout=10)
+            response.raise_for_status()
+            return response.json()
+        except requests.exceptions.ConnectionError:
+            # Remote node unreachable - return graceful defaults
+            logger.debug(f"Remote node {node['name']} unreachable for container {container_name}")
+            return {"status": "unknown", "cpu": 0.0, "ram": {"used": 0, "total": 0, "pct": 0.0}, "disk": "Unknown", "uptime": "Unknown"}
+        except Exception as e:
+            logger.debug(f"Failed to get container stats from remote node {node['name']}: {e}")
+            return {"status": "unknown", "cpu": 0.0, "ram": {"used": 0, "total": 0, "pct": 0.0}, "disk": "Unknown", "uptime": "Unknown"}
+
+async def get_container_status_local(container_name: str):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            LXC_CMD, "info", container_name,   # ← was: "lxc"
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await proc.communicate()
+        output = stdout.decode()
+        for line in output.splitlines():
+            if line.startswith("Status: "):
+                return line.split(": ", 1)[1].strip().lower()
+        return "unknown"
+    except Exception:
+        return "unknown"
+
+async def get_container_cpu_pct_local(container_name: str):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            LXC_CMD, "exec", container_name, "--", "top", "-bn1",   # ← was: "lxc"
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await proc.communicate()
+        output = stdout.decode()
+        for line in output.splitlines():
+            if '%Cpu(s):' in line:
+                # Parse CPU line - format: %Cpu(s): us,sy,ni,id,wa,hi,si,st
+                # Remove label and split by commas
+                cpu_data = line.split('%Cpu(s):')[1].strip()
+                parts = []
+                for item in cpu_data.split(','):
+                    # Extract number before the percentage/label
+                    val = item.split()[0].strip()
+                    try:
+                        parts.append(float(val))
+                    except ValueError:
+                        parts.append(0.0)
+                
+                if len(parts) >= 8:
+                    us = parts[0]  # user
+                    sy = parts[1]  # system
+                    ni = parts[2]  # nice
+                    id_ = parts[3] # idle
+                    wa = parts[4]  # wait
+                    hi = parts[5]  # hardware interrupt
+                    si = parts[6]  # software interrupt
+                    st = parts[7]  # steal
+                    return us + sy + ni + wa + hi + si + st
+        return 0.0
+    except Exception as e:
+        logger.error(f"Error getting container CPU for {container_name}: {e}")
+        return 0.0
+
+async def get_container_ram_local(container_name: str):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            LXC_CMD, "exec", container_name, "--", "free", "-m",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await proc.communicate()
+        lines = stdout.decode().splitlines()
+        if len(lines) > 1:
+            parts = lines[1].split()
+            total = int(parts[1])
+            used = int(parts[2])
+            pct = (used / total * 100) if total > 0 else 0.0
+            return {'used': used, 'total': total, 'pct': pct}
+        return {'used': 0, 'total': 0, 'pct': 0.0}
+    except Exception as e:
+        logger.error(f"Error getting RAM for {container_name}: {e}")
+        return {'used': 0, 'total': 0, 'pct': 0.0}
+
+async def get_container_disk_local(container_name: str):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            LXC_CMD, "exec", container_name, "--", "df", "-h", "/",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await proc.communicate()
+        lines = stdout.decode().splitlines()
+        for line in lines:
+            if '/dev/' in line and ' /' in line:
+                parts = line.split()
+                if len(parts) >= 5:
+                    used = parts[2]
+                    size = parts[1]
+                    perc = parts[4]
+                    return f"{used}/{size} ({perc})"
+        return "Unknown"
+    except Exception:
+        return "Unknown"
+
+async def get_container_uptime_local(container_name: str):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            LXC_CMD, "exec", container_name, "--", "uptime",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await proc.communicate()
+        return stdout.decode().strip() if stdout else "Unknown"
+    except Exception:
+        return "Unknown"
 
 async def get_container_status(container_name: str, node_id: Optional[int] = None):
     stats = await get_container_stats(container_name, node_id)
-    return stats.get("state", "unknown")
+    return stats['status']
 
 async def get_container_cpu(container_name: str, node_id: Optional[int] = None):
     stats = await get_container_stats(container_name, node_id)
-    return f"{stats.get('cpu', 0):.1f}%"
+    return f"{stats['cpu']:.1f}%"
 
 async def get_container_cpu_pct(container_name: str, node_id: Optional[int] = None):
     stats = await get_container_stats(container_name, node_id)
-    return stats.get("cpu", 0.0)
+    return stats['cpu']
 
 async def get_container_memory(container_name: str, node_id: Optional[int] = None):
     stats = await get_container_stats(container_name, node_id)
-    ram = stats.get("ram", {})
-    return f"{ram.get('used', 0)}/{ram.get('total', 0)} MB ({ram.get('pct', 0.0):.1f}%)"
+    ram = stats['ram']
+    return f"{ram['used']}/{ram['total']} MB ({ram['pct']:.1f}%)"
 
 async def get_container_ram_pct(container_name: str, node_id: Optional[int] = None):
     stats = await get_container_stats(container_name, node_id)
-    return stats.get("ram", {}).get("pct", 0.0)
+    return stats['ram']['pct']
 
 async def get_container_networks(container_name: str, node_id: Optional[int] = None) -> Dict[str, str]:
-    """Return {interface: ip} for the VM via its DHCP lease on the libvirt NAT network."""
-    ip = await vm_ip(container_name)
-    if ip:
-        return {"eth0": ip}
-    return {}
+    """Get all network interfaces and their IPs from a container using ip addr command"""
+    try:
+        if node_id is None:
+            node_id = find_node_id_for_container(container_name)
+        
+        # First attempt: Use simple ip addr show command
+        proc = await asyncio.create_subprocess_exec(
+            LXC_CMD, "exec", container_name, "--", "ip", "addr", "show",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        
+        networks = {}
+        
+        if proc.returncode == 0:
+            output = stdout.decode().strip()
+            
+            # Parse ip addr show output
+            # Format: 
+            # 2: eth0: <BROADCAST,RUNNING> mtu 1500
+            #     inet 10.0.0.10/24 brd 10.0.0.255 scope global eth0
+            
+            lines = output.split('\n')
+            current_interface = None
+            
+            for line in lines:
+                # Check for interface line (starts with number and interface name)
+                if line and line[0].isdigit():
+                    # Extract interface name from line like "2: eth0: <BROADCAST>"
+                    parts = line.split(':')
+                    if len(parts) >= 2:
+                        current_interface = parts[1].strip()
+                
+                # Check for inet line (IPv4 address)
+                elif 'inet ' in line and current_interface:
+                    # Extract IP from line like "    inet 10.0.0.10/24 brd 10.0.0.255 scope global eth0"
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and parts[0] == 'inet':
+                        ip_with_cidr = parts[1]
+                        ip = ip_with_cidr.split('/')[0]
+                        
+                        # Skip loopback
+                        if ip != "127.0.0.1" and current_interface != "lo":
+                            networks[current_interface] = ip
+        else:
+            logger.warning(f"Failed to get network info for {container_name}: {stderr.decode()}")
+        
+        if networks:
+            logger.info(f"Found {len(networks)} network interfaces on {container_name}: {networks}")
+        else:
+            logger.warning(f"No usable network interfaces found for {container_name}")
+        
+        return networks
+    except Exception as e:
+        logger.error(f"Error getting networks for {container_name}: {e}")
+        return {}
 
 async def get_container_disk(container_name: str, node_id: Optional[int] = None):
     stats = await get_container_stats(container_name, node_id)
-    return stats.get("disk", "Unknown")
+    return stats['disk']
 
 async def get_container_uptime(container_name: str, node_id: Optional[int] = None):
     stats = await get_container_stats(container_name, node_id)
-    return stats.get("uptime", "Unknown")
-
+    return stats['uptime']
 
 def get_uptime():
     """Get system uptime - cross-platform compatible"""
@@ -1190,10 +1497,18 @@ def get_uptime():
         logger.debug(f"Error getting uptime: {e}")
         return "Unknown"
 
-# KVM storage pool (libvirt default pool). Kept for compatibility with
-# existing config and DB schema; libvirt uses the 'default' pool.
+# Try to detect default storage pool or use common defaults
 def get_default_storage_pool():
-    return "default"
+    try:
+        result = subprocess.run([LXC_CMD, 'storage', 'list', '--format', 'csv'], 
+                              capture_output=True, text=True)
+        lines = result.stdout.strip().split('\n')
+        if lines and lines[0]:
+            # Get first storage pool
+            return lines[0].split(',')[0]
+    except:
+        pass
+    return "default"  # Fallback to 'default'
 
 DEFAULT_STORAGE_POOL = os.getenv('DEFAULT_STORAGE_POOL', get_default_storage_pool())
 
@@ -1209,12 +1524,6 @@ async def on_ready():
     logger.info(f"Loaded {total} VPS records from database.")
     await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name=f"{BOT_NAME} VPS Manager"))
     logger.info(f"{BOT_NAME} Bot is ready!")
-    # Ensure host networking for VM internet access (IP forwarding + NAT masquerade)
-    try:
-        await kvm_lib.ensure_host_networking()
-        logger.info("Host networking configured for VM internet access.")
-    except Exception as e:
-        logger.warning(f"Could not configure host networking: {e}")
     # Start auto-save background task (only once)
     if not hasattr(bot, '_auto_save_started'):
         bot._auto_save_started = True
@@ -1409,7 +1718,7 @@ async def my_vps(ctx):
             inline=False
         )
 
-    embed.set_footer(text=f"Made by broken • VPS Control Panel")
+    embed.set_footer(text=f"Made by Hopingboyz • VPS Control Panel")
     embed.timestamp = ctx.message.created_at
 
     await ctx.send(embed=embed)
@@ -1420,14 +1729,10 @@ async def lxc_list(ctx, node_id: int = 1):
     try:
         result = await execute_lxc("", "list", node_id=node_id)
         node = get_node(node_id)
-        embed = create_info_embed(f"VMs List on {node['name']}", result)
+        embed = create_info_embed(f"LXC Containers List on {node['name']}", result)
         await ctx.send(embed=embed)
     except Exception as e:
         await ctx.send(embed=create_error_embed("Error", str(e)))
-
-@bot.command(name='kvm-list')
-async def kvm_list_alias(ctx, node_id: int = 1):
-    await lxc_list(ctx, node_id)
 
 class NodeSelectView(discord.ui.View):
     def __init__(self, ram: int, cpu: int, disk: int, user: discord.Member, ctx, expiry_days: int = None):
@@ -1486,40 +1791,59 @@ class OSSelectView(discord.ui.View):
             return
         os_version = self.select.values[0]
         self.select.disabled = True
-        creating_embed = create_info_embed("Creating VM", f"Deploying {os_version} VM for {self.user.mention} on node {self.node_id}...")
+        creating_embed = create_info_embed("Creating VPS", f"Deploying {os_version} VPS for {self.user.mention} on node {self.node_id}...")
         await interaction.response.edit_message(embed=creating_embed, view=self)
         user_id = str(self.user.id)
-        username = self.user.name.lower().replace(" ", "-")[:15]
+        # Create shorter container name with GLOBAL VPS ID
+        username = self.user.name.lower().replace(" ", "-")[:15]  # Limit to 15 chars
+        
+        # Get next global VPS ID from database (auto-increment)
         conn = get_db()
         cur = conn.cursor()
         cur.execute("SELECT MAX(id) FROM vps")
         max_id = cur.fetchone()[0] or 0
         global_vps_id = max_id + 1
         conn.close()
+        
+        # New naming format: <sanitized-username>-vps-<global-id>
+        # Example: hopingboyz-vps-1, alexuser-vps-2, btw-infinite-vps-3
+        # Sanitize username: remove underscores, spaces, special chars
         sanitized_username = sanitize_username_for_container(username)
-        vm_name = f"{sanitized_username}-vps-{global_vps_id}"
-        ram_gb = self.ram
-        cpu = self.cpu
-        disk_gb = self.disk
-        root_password = generate_strong_password()
+        container_name = f"{sanitized_username}-vps-{global_vps_id}"
+        ram_mb = self.ram * 1024
         try:
-            result = await provision_vm(vm_name, ram_gb, cpu, disk_gb, os_version, root_password)
-            if not result.get("ok"):
-                raise Exception(result.get("error", "Provisioning failed"))
-            await recreate_port_forwards(vm_name)
+            await execute_lxc(container_name, f"init {os_version} {container_name} -s {DEFAULT_STORAGE_POOL} -c security.privileged=true", node_id=self.node_id)
+            await execute_lxc(container_name, f"config set {container_name} limits.memory {ram_mb}MB", node_id=self.node_id)
+            await execute_lxc(container_name, f"config set {container_name} limits.cpu {self.cpu}", node_id=self.node_id)
+            await execute_lxc(container_name, f"config device set {container_name} root size={self.disk}GB", node_id=self.node_id)
+            await apply_lxc_config(container_name, self.node_id)
+            await execute_lxc(container_name, f"start {container_name}", node_id=self.node_id)
+            await apply_internal_permissions(container_name, self.node_id)
+            await recreate_port_forwards(container_name)
+            
+            # Generate strong password
+            root_password = generate_strong_password()
+            
+            # Configure SSH and set password
+            success, result = await configure_ssh(container_name, self.node_id, root_password)
+            if not success:
+                logger.warning(f"SSH configuration partially failed: {result}")
+            
+            # Execute HOST_MOTD command if configured
             if HOST_MOTD:
                 try:
-                    rc, out, err = await ssh_exec(vm_name, HOST_MOTD, timeout=60)
-                    logger.info(f"HOST_MOTD executed on {vm_name}: rc={rc}")
+                    await execute_lxc(container_name, f"exec {container_name} -- bash -c \"{HOST_MOTD}\"", node_id=self.node_id)
+                    logger.info(f"HOST_MOTD executed on {container_name}")
                 except Exception as e:
-                    logger.warning(f"HOST_MOTD execution failed for {vm_name}: {e}")
-            config_str = f"{ram_gb}GB RAM / {cpu} CPU / {disk_gb}GB Disk"
+                    logger.warning(f"HOST_MOTD execution failed for {container_name}: {e}")
+            
+            config_str = f"{self.ram}GB RAM / {self.cpu} CPU / {self.disk}GB Disk"
             vps_info = {
-                "container_name": vm_name,
+                "container_name": container_name,
                 "node_id": self.node_id,
-                "ram": f"{ram_gb}GB",
-                "cpu": str(cpu),
-                "storage": f"{disk_gb}GB",
+                "ram": f"{self.ram}GB",
+                "cpu": str(self.cpu),
+                "storage": f"{self.disk}GB",
                 "config": config_str,
                 "os_version": os_version,
                 "status": "running",
@@ -1530,8 +1854,7 @@ class OSSelectView(discord.ui.View):
                 "shared_with": [],
                 "expiration_date": (datetime.now() + timedelta(days=self.expiry_days)).isoformat(),
                 "root_password": root_password,
-                "ip": result.get("ip"),
-                "ssh_key": result.get("ssh_key"),
+                "id": global_vps_id
             }
             if user_id not in vps_data:
                 vps_data[user_id] = []
@@ -1544,43 +1867,78 @@ class OSSelectView(discord.ui.View):
                         await self.user.add_roles(vps_role, reason=f"{BOT_NAME} VPS ownership granted")
                     except discord.Forbidden:
                         logger.warning(f"Failed to assign VPS role to {self.user.name}")
-            success_embed = create_success_embed("VM Created Successfully")
+            success_embed = create_success_embed("VPS Created Successfully")
             add_field(success_embed, "Owner", self.user.mention, True)
-            add_field(success_embed, "VM ID", f"#{global_vps_id}", True)
-            add_field(success_embed, "VM", f"`{vm_name}`", True)
+            add_field(success_embed, "VPS ID", f"#{global_vps_id}", True)
+            add_field(success_embed, "Container", f"`{container_name}`", True)
             add_field(success_embed, "Node", get_node(self.node_id)['name'], True)
-            add_field(success_embed, "Resources", f"**RAM:** {ram_gb}GB | **CPU:** {cpu} Cores | **Storage:** {disk_gb}GB", False)
+            add_field(success_embed, "Resources", f"**RAM:** {self.ram}GB\n**CPU:** {self.cpu} Cores\n**Storage:** {self.disk}GB", False)
             add_field(success_embed, "OS", os_version, True)
-            add_field(success_embed, "Networking", "libvirt default NAT (DHCP). Use !ports to expose SSH externally.", True)
+            add_field(success_embed, "SSH Configuration", "✅ Configured (PasswordAuth enabled)", True)
+            add_field(success_embed, "SSH & Password", "✅ SSH configured for password authentication\n🔐 Root password generated and sent via DM\n📧 Check your DMs for SSH credentials!", False)
+            add_field(success_embed, "Features", "Nesting, Privileged, FUSE, Kernel Modules (Docker Ready), Unprivileged Ports from 0", False)
+            add_field(success_embed, "Disk Note", "Run `sudo resize2fs /` inside VPS if needed to expand filesystem.", False)
             await interaction.followup.send(embed=success_embed)
-            dm_embed = create_success_embed("🎉 VM Created Successfully!", "Your new VM is ready to use!")
-            vps_details = f"""\
-**VM ID:** #{global_vps_id}
-**VM:** `{vm_name}`
+            dm_embed = create_success_embed("🎉 VPS Created Successfully!", f"Your new VPS is ready to use!")
+            
+            # VPS Details Section
+            vps_details = f"""
+**VPS ID:** #{global_vps_id}
+**Container:** `{container_name}`
 **Configuration:** {config_str}
 **Operating System:** {os_version}
 **Status:** 🟢 Running
 **Created:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 **Expiration:** {(datetime.now() + timedelta(days=self.expiry_days)).strftime('%Y-%m-%d %H:%M:%S')} ({self.expiry_days} days)
 """
-            add_field(dm_embed, "📊 VM Details", vps_details.strip(), False)
-            ip = result.get("ip")
-            ssh_key = result.get("ssh_key")
-            lines = ["**🔑 Login Credentials:**", f"**Username:** `root`", f"**Password:** `{root_password}`"]
-            if ip:
-                lines.append(f"**🖥️ VM IP (libvirt NAT):** `{ip}`")
-                lines.append(f"`ssh root@{ip}`")
-                lines.append("Note: The VM is on the libvirt NAT network and is not directly reachable from outside the host.")
-                lines.append(f"Use `{PREFIX}ports add <vm_number> 22` to expose SSH via a host port, or `{PREFIX}manage` → **🔄 Reconnect Tunnel**.")
+            add_field(dm_embed, "📊 VPS Details", vps_details.strip(), False)
+            
+            # Get all network interfaces - with timeout to prevent hanging
+            try:
+                networks = await asyncio.wait_for(
+                    get_container_networks(container_name, self.node_id),
+                    timeout=3.0
+                )
+            except asyncio.TimeoutError:
+                logger.warning(f"Timeout getting networks for {container_name}")
+                networks = {}
+            
+            if networks:
+                # Format SSH access info with all real interfaces
+                ssh_access_info = "**🖥️ Available Connection Points:**\n"
+                for interface, ip in sorted(networks.items()):
+                    ssh_access_info += f"└─ **{interface}:** `ssh root@{ip}`\n"
+                ssh_access_info += f"\n**🔑 Login Credentials:**\n"
+                ssh_access_info += f"**Username:** `root`\n"
+                ssh_access_info += f"**Password:** `{root_password}`\n"
+                ssh_access_info += f"\n**⚠️ Important:** Save this password securely!"
             else:
-                lines.append("**📡 Network:** Waiting for DHCP lease. Check `!manage` → **📊 Stats** for the IP once leased.")
-            lines.append("**⚠️ Important:** Save this password securely!")
-            ssh_access_info = "\n".join(lines)
+                # If no interfaces found, still show credentials (important!)
+                ssh_access_info = "**🔑 Login Credentials:**\n"
+                ssh_access_info += f"**Username:** `root`\n"
+                ssh_access_info += f"**Password:** `{root_password}`\n"
+                ssh_access_info += f"\n**📡 Network Setup:**\n"
+                ssh_access_info += "Your VPS is initializing its network interfaces.\n"
+                ssh_access_info += "They will be available in a few seconds.\n"
+                ssh_access_info += f"\n**⚠️ Important:** Save this password securely!"
+            
             add_field(dm_embed, "🔐 SSH Credentials & Access", ssh_access_info, False)
-            features_info = "✅ **SSH:** Password authentication enabled (via cloud-init) | ✅ **SFTP:** File transfer available | ✅ **Root:** Full root access granted | ✅ **NAT Networking:** VM on libvirt default NAT network | ✅ **Full virtualization:** KVM VM (not a container)"
+            
+            # SSH Features
+            features_info = """✅ **SSH:** Password authentication enabled
+✅ **SFTP:** File transfer available
+✅ **Root:** Full root access granted
+✅ **Ports:** All ports available for forwarding
+✅ **Docker:** Nesting, privileged mode, FUSE enabled
+✅ **Features:** Complete Linux container with full capabilities"""
             add_field(dm_embed, "⚙️ Features & Capabilities", features_info, False)
-            support_lines = ["**Need Help?**", f"• Use `{PREFIX}manage` to start/stop/reinstall your VM", f"• Use `{PREFIX}ports` to expose ports (e.g. SSH) externally", "• Contact admin for issues or upgrades"]
-            support_info = "\n".join(support_lines)
+            
+            # Support Section
+            support_info = f"""**Need Help?**
+• Use `{PREFIX}manage` to start/stop/reinstall your VPS
+• Click 🔐 in manage to regenerate password
+• Contact admin for issues or upgrades
+• Check logs with: `journalctl -xe`"""
             add_field(dm_embed, "📞 Support & Management", support_info, False)
             try:
                 await self.user.send(embed=dm_embed)
@@ -1626,23 +1984,38 @@ class ReinstallOSSelectView(discord.ui.View):
         self.add_item(self.select)
 
     async def select_os(self, interaction: discord.Interaction):
-        if str(interaction.user.id) != str(self.ctx.author.id):
-            await interaction.response.send_message(embed=create_error_embed("Access Denied", "Only the command author can select."), ephemeral=True)
-            return
         os_version = self.select.values[0]
         self.select.disabled = True
-        creating_embed = create_info_embed("Reinstalling VM", f"Deploying {os_version} for `{self.container_name}`...")
+        creating_embed = create_info_embed("Reinstalling VPS", f"Deploying {os_version} for `{self.container_name}`...")
         await interaction.response.edit_message(embed=creating_embed, view=self)
-        ram_gb = self.ram_gb
-        cpu = self.cpu
-        disk_gb = self.storage_gb
+        ram_mb = self.ram_gb * 1024
+        
+        # Generate new password for reinstall
         new_password = generate_strong_password()
+        
         try:
-            # Reinstall = wipe the old VM, then fresh provision.
-            await delete_vm(self.container_name)
-            result = await provision_vm(self.container_name, ram_gb, cpu, disk_gb, os_version, new_password)
-            if not result.get("ok"):
-                raise Exception(result.get("error", "Reinstall failed"))
+            # No need to delete again; already deleted in confirmation
+            await execute_lxc(self.container_name, f"init {os_version} {self.container_name} -s {DEFAULT_STORAGE_POOL} -c security.privileged=true", node_id=self.node_id)
+            await execute_lxc(self.container_name, f"config set {self.container_name} limits.memory {ram_mb}MB", node_id=self.node_id)
+            await execute_lxc(self.container_name, f"config set {self.container_name} limits.cpu {self.cpu}", node_id=self.node_id)
+            await execute_lxc(self.container_name, f"config device set {self.container_name} root size={self.storage_gb}GB", node_id=self.node_id)
+            await apply_lxc_config(self.container_name, self.node_id)
+            await execute_lxc(self.container_name, f"start {self.container_name}", node_id=self.node_id)
+            await apply_internal_permissions(self.container_name, self.node_id)
+            
+            # Configure SSH and set new password
+            success, result = await configure_ssh(self.container_name, self.node_id, new_password)
+            if not success:
+                logger.warning(f"SSH configuration partially failed: {result}")
+            
+            # Execute HOST_MOTD command if configured
+            if HOST_MOTD:
+                try:
+                    await execute_lxc(self.container_name, f"exec {self.container_name} -- bash -c \"{HOST_MOTD}\"", node_id=self.node_id)
+                    logger.info(f"HOST_MOTD executed on {self.container_name}")
+                except Exception as e:
+                    logger.warning(f"HOST_MOTD execution failed for {self.container_name}: {e}")
+            
             await recreate_port_forwards(self.container_name)
             target_vps = vps_data[self.owner_id][self.actual_idx]
             target_vps["os_version"] = os_version
@@ -1650,61 +2023,124 @@ class ReinstallOSSelectView(discord.ui.View):
             target_vps["suspended"] = False
             target_vps["created_at"] = datetime.now().isoformat()
             target_vps["root_password"] = new_password
-            config_str = f"{ram_gb}GB RAM / {cpu} CPU / {disk_gb}GB Disk"
+            config_str = f"{self.ram_gb}GB RAM / {self.cpu} CPU / {self.storage_gb}GB Disk"
             target_vps["config"] = config_str
-            target_vps["ip"] = result.get("ip")
-            target_vps["ssh_key"] = result.get("ssh_key")
-            # Preserve expiration date during reinstall
+            # IMPORTANT: Preserve expiration date during reinstall
+            # If expiration_date is missing or None, set it to current expiration + DEFAULT_VPS_EXPIRATION_DAYS
             if not target_vps.get('expiration_date'):
+                # No expiration was set, so set it now
                 target_vps['expiration_date'] = (datetime.now() + timedelta(days=DEFAULT_VPS_EXPIRATION_DAYS)).isoformat()
+            # If expiration_date exists, keep it as is - don't reset on reinstall
             save_vps_data_immediate()
-            success_embed = create_success_embed("Reinstall Complete", f"VM `{self.container_name}` has been successfully reinstalled!")
-            add_field(success_embed, "Resources", f"**RAM:** {ram_gb}GB\n**CPU:** {cpu} Cores\n**Storage:** {disk_gb}GB", False)
+            success_embed = create_success_embed("Reinstall Complete", f"VPS `{self.container_name}` has been successfully reinstalled!")
+            add_field(success_embed, "Resources", f"**RAM:** {self.ram_gb}GB\n**CPU:** {self.cpu} Cores\n**Storage:** {self.storage_gb}GB", False)
             add_field(success_embed, "OS", os_version, True)
             add_field(success_embed, "SSH Configuration", "✅ Configured (PasswordAuth enabled)\n🔐 New password generated and sent via DM", True)
+            add_field(success_embed, "Features", "Nesting, Privileged, FUSE, Kernel Modules (Docker Ready), Unprivileged Ports from 0", False)
+            add_field(success_embed, "Disk Note", "Run `sudo resize2fs /` inside VPS if needed to expand filesystem.", False)
             await interaction.followup.send(embed=success_embed, ephemeral=True)
+            
+            # Send DM to owner with new password
             try:
                 owner = await bot.fetch_user(int(self.owner_id))
-                dm_embed = create_success_embed("🔄 VM Reinstalled Successfully!", f"Your VM `{self.container_name}` is ready with a new operating system!")
-                vps_details = f"""**VM:** `{self.container_name}`
+                dm_embed = create_success_embed("🔄 VPS Reinstalled Successfully!", f"Your VPS `{self.container_name}` is ready with a new operating system!")
+                
+                # VPS Details Section
+                vps_details = f"""
+**Container:** `{self.container_name}`
 **New OS:** {os_version}
-**Configuration:** {config_str}
+**Configuration:** {self.ram_gb}GB RAM / {self.cpu} CPU / {self.storage_gb}GB Disk
 **Status:** 🟢 Running
 **Reinstalled:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 """
-                add_field(dm_embed, "📊 VM Details", vps_details.strip(), False)
-                ip = result.get("ip")
-                ssh_access_info = "**🔑 New Login Credentials:**\n"
-                ssh_access_info += f"**Username:** `root`\n"
-                ssh_access_info += f"**Password:** `{new_password}`\n"
-                if ip:
-                    ssh_access_info += f"\n**🖥️ VM IP (libvirt NAT):** `{ip}`\n"
-                    ssh_access_info += f"`ssh root@{ip}`\n"
+                add_field(dm_embed, "📊 VPS Details", vps_details.strip(), False)
+                
+                # Get all network interfaces - with timeout to prevent hanging
+                                # Start Pinggy tunnel after reinstall
+                pinggy_raw = await start_pinggy_tunnel(self.container_name, self.node_id)
+                pinggy_host, pinggy_port = parse_pinggy_url(pinggy_raw) if pinggy_raw else (None, None)
+
+                # Store tunnel info
+                target_vps['pinggy_host'] = pinggy_host
+                target_vps['pinggy_port'] = pinggy_port
+
+                # Get internal network IPs
+                try:
+                    networks = await asyncio.wait_for(
+                        get_container_networks(self.container_name, self.node_id),
+                        timeout=5.0
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(f"Timeout getting networks for {self.container_name}")
+                    networks = {}
+
+                # Build SSH info showing BOTH tunnel and internal IPs
+                if pinggy_host and pinggy_port:
+                    ssh_access_info = (
+                        f"**🌐 Pinggy Tunnel (Recommended):**\n"
+                        f"`ssh root@{pinggy_host} -p {pinggy_port}`\n\n"
+                    )
+                    if networks:
+                        ssh_access_info += "**🖥️ Internal Network IPs:**\n"
+                        for interface, ip in sorted(networks.items()):
+                            ssh_access_info += f"└─ **{interface}:** `ssh root@{ip}`\n"
+                        ssh_access_info += "\n"
+                        ssh_access_info += (
+                        f"**🔑 New Login Credentials:**\n"
+                        f"**Username:** `root`\n"
+                        f"**Password:** `{new_password}`\n\n"
+                        f"⚠️ Save this password securely!\n"
+                        f"🔄 If tunnel disconnects, use `{PREFIX}manage` → **🔄 Reconnect Tunnel**."
+                    )
                 else:
-                    ssh_access_info += "\n**📡 Network:** Waiting for DHCP lease.\n"
-                ssh_access_info += "\n⚠️ Save this password securely!\n🔄 Use `{PREFIX}manage` → **🔄 Reconnect Tunnel** for SSH access."
+                    if networks:
+                        ssh_access_info = "**🖥️ Available Connection Points:**\n"
+                        for interface, ip in sorted(networks.items()):
+                            ssh_access_info += f"└─ **{interface}:** `ssh root@{ip}`\n"
+                        ssh_access_info += (
+                            f"\n**🔑 New Login Credentials:**\n"
+                            f"**Username:** `root`\n"
+                            f"**Password:** `{new_password}`\n\n"
+                            f"⚠️ Save this password securely!"
+                        )
+                    else:
+                        ssh_access_info = (
+                            f"**🔑 New Login Credentials:**\n"
+                            f"**Username:** `root`\n"
+                            f"**Password:** `{new_password}`\n\n"
+                            f"📡 Network initializing, check in a few seconds.\n"
+                            f"Use `{PREFIX}manage` → **🔄 Reconnect Tunnel** for SSH access.\n\n"
+                            f"⚠️ Save this password securely!"
+                        )
+
                 add_field(dm_embed, "🔐 SSH Credentials & Access", ssh_access_info, False)
-                features_info = """✅ **SSH:** Password authentication enabled (via cloud-init)
+                
+                # SSH Features
+                features_info = """✅ **SSH:** Password authentication enabled
 ✅ **SFTP:** File transfer available
 ✅ **Root:** Full root access granted
+✅ **Ports:** All ports available for forwarding
+✅ **Docker:** Nesting, privileged mode, FUSE enabled
 ✅ **Fresh:** Clean OS installation ready to use"""
                 add_field(dm_embed, "⚙️ Features & Capabilities", features_info, False)
+                
+                # Support Section
                 support_info = f"""**Need Help?**
-• Use `{PREFIX}manage` to manage your VM
+• Use `{PREFIX}manage` to manage your VPS
+• Click 🔐 in manage to regenerate password
 • Contact admin for issues or upgrades
 • Your data from the previous OS has been wiped"""
                 add_field(dm_embed, "📞 Support & Management", support_info, False)
+                
                 await owner.send(embed=dm_embed)
             except Exception as e:
                 logger.warning(f"Failed to send reinstall DM to {self.owner_id}: {e}")
+            
             self.stop()
         except Exception as e:
             error_embed = create_error_embed("Reinstall Failed", f"Error: {str(e)}")
             await interaction.followup.send(embed=error_embed, ephemeral=True)
             self.stop()
-
-
-
 
 class ManageView(discord.ui.View):
     def __init__(self, user_id, vps_list, is_shared=False, owner_id=None, is_admin=False, actual_index: Optional[int] = None):
@@ -2022,17 +2458,71 @@ class ManageView(discord.ui.View):
                 if current_status != 'running':
                     await interaction.followup.send(embed=create_error_embed("VPS Not Running", "Start the VPS before accessing SSH."), ephemeral=True)
                     return
-                cn = container_name
-                rc, out, err = await ssh_exec(cn, "apt-get update -qq -y && apt-get install -y tmate", timeout=120)
-                if rc != 0:
-                    await interaction.followup.send(embed=create_error_embed("Install Failed", "Could not install tmate. Check VM internet access."), ephemeral=True)
-                    return
-                session_name = f"vps-{cn}-{datetime.now().strftime('%H%M%S')}"
-                sock = f"/tmp/{session_name}.sock"
-                await ssh_exec(cn, f"tmate -S {sock} new-session -d -s {session_name}", timeout=15)
-                await asyncio.sleep(3)
-                rc, out, err = await ssh_exec(cn, f"tmate -S {sock} display -p '#{{tmate_ssh}}'", timeout=10)
-                ssh_url = out.strip() if rc == 0 else ""
+
+                node = get_node(node_id)
+
+                async def run_shell(cmd: str, timeout: int = 120) -> tuple:
+                    """Run a shell command, return (stdout, stderr, returncode)."""
+                    proc = await asyncio.create_subprocess_shell(
+                        cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE
+                    )
+                    try:
+                        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await proc.wait()
+                        stdout, stderr = b"", b"timeout"
+                    return stdout.decode(), stderr.decode(), proc.returncode
+
+                cn = container_name  # shorthand
+
+                if node and node['is_local']:
+                    # Step 1: install tmate inside the container
+                    _, _, rc = await run_shell(
+                        f"{LXC_CMD} exec {cn} -- bash -c 'apt-get update -qq -y && apt-get install -y tmate'",
+                        timeout=120
+                    )
+                    if rc != 0:
+                        await interaction.followup.send(embed=create_error_embed("Install Failed", "Could not install tmate. Check VPS internet access."), ephemeral=True)
+                        return
+
+                    # Step 2: start a tmate session and grab the SSH link
+                    session_name = f"vps-{cn}-{datetime.now().strftime('%H%M%S')}"
+                    sock = f"/tmp/{session_name}.sock"
+
+                    await run_shell(f"{LXC_CMD} exec {cn} -- tmate -S {sock} new-session -d -s {session_name}", timeout=15)
+                    await asyncio.sleep(3)
+                    stdout, _, _ = await run_shell(
+                        f"{LXC_CMD} exec {cn} -- tmate -S {sock} display -p '#{{tmate_ssh}}'",
+                        timeout=10
+                    )
+                    ssh_url = stdout.strip()
+                else:
+                    # Remote node fallback via execute_lxc (uses requests)
+                    try:
+                        await execute_lxc(
+                            cn,
+                            f"exec {cn} -- bash -c 'apt-get update -qq -y && apt-get install -y tmate'",
+                            node_id=node_id, timeout=120
+                        )
+                    except Exception as e:
+                        await interaction.followup.send(embed=create_error_embed("Install Failed", str(e)), ephemeral=True)
+                        return
+                    session_name = f"vps-{cn}-{datetime.now().strftime('%H%M%S')}"
+                    sock = f"/tmp/{session_name}.sock"
+                    try:
+                        await execute_lxc(cn, f"exec {cn} -- tmate -S {sock} new-session -d -s {session_name}", node_id=node_id, timeout=15)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(3)
+                    try:
+                        raw = await execute_lxc(cn, f"exec {cn} -- tmate -S {sock} display -p '#{{tmate_ssh}}'", node_id=node_id, timeout=10)
+                        ssh_url = raw.strip() if isinstance(raw, str) else ""
+                    except Exception:
+                        ssh_url = ""
+
                 if ssh_url:
                     try:
                         ssh_embed = create_embed("🔑 SSH Access", f"tmate SSH link for VPS `{cn}`:", 0x00ff88)
@@ -2046,8 +2536,7 @@ class ManageView(discord.ui.View):
                         await interaction.followup.send(embed=create_success_embed("✅ SSH Sent", "Check your DMs for the SSH link!"), ephemeral=True)
             except Exception as e:
                 await interaction.followup.send(embed=create_error_embed("SSH Failed", str(e)), ephemeral=True)
-
-
+                
         elif action == 'sshx':
             if suspended:
                 await interaction.followup.send(embed=create_error_embed("Access Denied", "Cannot access suspended VPS."), ephemeral=True)
@@ -2057,16 +2546,128 @@ class ManageView(discord.ui.View):
                 if current_status != 'running':
                     await interaction.followup.send(embed=create_error_embed("VPS Not Running", "Start the VPS before using SSHX."), ephemeral=True)
                     return
-                await interaction.followup.send(embed=create_info_embed("🌐 SSHX", "Generating SSHX link… please wait ~10 seconds."), ephemeral=True)
+                await interaction.followup.send(embed=create_info_embed("🌐 SSHX", "Generating SSHX link… please wait ~6 seconds."), ephemeral=True)
+
                 cn = container_name
-                import re
-                await ssh_exec(cn, "apt-get install -y curl 2>/dev/null; curl -sSf https://sshx.io/get | sh", timeout=90)
-                rc, out, err = await ssh_exec(cn, "sshx 2>&1 | head -n 30", timeout=20)
-                sshx_link = ""
-                if rc == 0:
-                    m = re.search(r'https://sshx.io/s/[A-Za-z0-9#=_-]+', out)
-                    if m:
-                        sshx_link = m.group(0)
+                node = get_node(node_id)
+
+                async def shell(cmd: str, timeout: int = 120) -> tuple:
+                    proc = await asyncio.create_subprocess_shell(
+                        cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE
+                    )
+                    try:
+                        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        try:
+                            proc.kill()
+                            await proc.wait()
+                        except Exception:
+                            pass
+                        out, err = b"", b""
+                    return (out or b"").decode(errors="ignore"), (err or b"").decode(errors="ignore"), proc.returncode
+
+                def extract_sshx_link(text: str) -> str:
+                    for line in text.splitlines():
+                        for part in line.split():
+                            if "sshx.io/s/" in part:
+                                return part.strip().rstrip(".,;")
+                    return ""
+
+                if node and node['is_local']:
+                    # Step 1: Check if sshx already installed
+                    check_out, _, check_rc = await shell(
+                        f"{LXC_CMD} exec {cn} -- bash -c 'command -v sshx || ls /root/.local/bin/sshx 2>/dev/null || ls /usr/local/bin/sshx 2>/dev/null'",
+                        timeout=10
+                    )
+                    sshx_bin = check_out.strip().splitlines()[0].strip() if check_out.strip() else ""
+
+                    if not sshx_bin:
+                        # Not installed — install now
+                        out_i, err_i, rc = await shell(
+                        f"{LXC_CMD} exec {cn} -- bash -c "
+                        f"'apt-get install -y curl 2>/dev/null; curl -sSf https://sshx.io/get | sh'",
+                        timeout=90
+                    )
+                
+                        if rc != 0 and "sshx" not in (out_i + err_i).lower():
+                            logger.warning(f"SSHX install may have failed for {cn}: rc={rc} err={err_i[:300]}")
+                        # Re-check path after install
+                        check_out2, _, _ = await shell(
+                            f"{LXC_CMD} exec {cn} -- bash -c 'command -v sshx || ls /root/.local/bin/sshx 2>/dev/null || ls /usr/local/bin/sshx 2>/dev/null'",
+                            timeout=10
+                        )
+                        sshx_bin = check_out2.strip().splitlines()[0].strip() if check_out2.strip() else "sshx"
+
+                    # Step 2: Run sshx and grab link
+                    cmd = (
+                        f"{LXC_CMD} exec {cn} -- bash -c "
+                        f"\"script -qc '{sshx_bin}' /dev/null\""
+                    )
+                    proc = await asyncio.create_subprocess_shell(
+                        cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT
+                    )
+                                        # Step 2: First try to grab existing sshx link from state file
+                    sshx_link = ""
+                    grep_out, _, _ = await shell(
+                        f"{LXC_CMD} exec {cn} -- bash -c "
+                        f"'grep -aho \"https://sshx.io/s/[A-Za-z0-9#=_-]*\" /root/.sshx/* 2>/dev/null | head -n1'",
+                        timeout=5
+                    )
+                    sshx_link = extract_sshx_link(grep_out)
+
+                    if not sshx_link:
+                        # Start sshx in background and wait for state file
+                        await shell(
+                            f"{LXC_CMD} exec {cn} -- bash -c "
+                            f"'nohup {sshx_bin} > /tmp/sshx.log 2>&1 &'",
+                            timeout=10
+                        )
+                        # Wait for link to appear in log
+                        for _ in range(10):
+                            await asyncio.sleep(1)
+                            grep_out2, _, _ = await shell(
+                                f"{LXC_CMD} exec {cn} -- bash -c "
+                                f"'grep -aho \"https://sshx.io/s/[A-Za-z0-9#=_-]*\" /tmp/sshx.log 2>/dev/null | head -n1'",
+                                timeout=5
+                            )
+                            sshx_link = extract_sshx_link(grep_out2)
+                            if sshx_link:
+                                break
+                else:
+                    # Remote node
+                    try:
+                        await execute_lxc(
+                            cn,
+                            f"exec {cn} -- bash -c 'command -v sshx || (apt-get install -y curl 2>/dev/null; curl -sSf https://sshx.io/get | sh)'",
+                            node_id=node_id, timeout=90
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        raw = await execute_lxc(
+                            cn,
+                            f"exec {cn} -- bash -c \"script -qc 'sshx' /dev/null\"",
+                            node_id=node_id, timeout=20
+                        )
+                        sshx_link = extract_sshx_link(raw if isinstance(raw, str) else "")
+                    except Exception:
+                        sshx_link = ""
+                    if not sshx_link:
+                        try:
+                            raw2 = await execute_lxc(
+                                cn,
+                                f"exec {cn} -- bash -c "
+                                f"'grep -aho \"https://sshx.io/s/[A-Za-z0-9#=_-]*\" /root/.sshx/* 2>/dev/null | head -n1'",
+                                node_id=node_id, timeout=10
+                            )
+                            sshx_link = extract_sshx_link(raw2 if isinstance(raw2, str) else "")
+                        except Exception:
+                            pass
+
                 if sshx_link:
                     try:
                         sshx_embed = create_embed("🌐 SSHX Link", f"SSHX web terminal for VPS `{cn}`:", 0x7289da)
@@ -2077,12 +2678,11 @@ class ManageView(discord.ui.View):
                     except discord.Forbidden:
                         await interaction.followup.send(embed=create_error_embed("DM Failed", "Enable DMs to receive the SSHX link!"), ephemeral=True)
                 else:
-                    await interaction.followup.send(embed=create_error_embed("SSHX Failed", "Could not retrieve SSHX link. Make sure the VM has internet access and try again."), ephemeral=True)
+                    await interaction.followup.send(embed=create_error_embed("SSHX Failed", "Could not retrieve SSHX link. Make sure the VPS has internet access and try again."), ephemeral=True)
             except Exception as e:
                 await interaction.followup.send(embed=create_error_embed("SSHX Error", str(e)), ephemeral=True)
                 return
-
-
+            
         elif action == 'reconnect_tunnel':
             target_vps = vps_data[self.owner_id][actual_idx]
             container_name = target_vps['container_name']
@@ -2401,12 +3001,12 @@ async def vps_list(ctx, node_id: int = 1):
             )
             chunk_text = "\n".join(chunk)
             add_field(page_embed, "📋 **VPS List**", f"```{chunk_text}```", False)
-            page_embed.set_footer(text=f"Made by broken • {len(vps_info)} VPS shown")
+            page_embed.set_footer(text=f"Made by Hopingboyz • {len(vps_info)} VPS shown")
             await ctx.send(embed=page_embed)
     else:
         add_field(embed, "📋 **VPS List**", "No deployments yet. Launch one! 🚀", False)
 
-    embed.set_footer(text=f"Made by broken • Total: {len(vps_info)} VPS")
+    embed.set_footer(text=f"Made by Hopingboyz • Total: {len(vps_info)} VPS")
     await ctx.send(embed=embed)
 
 @bot.command(name='list-all')
@@ -2840,23 +3440,15 @@ async def add_resources(ctx, vps_id: str, ram: int = None, cpu: int = None, disk
         new_disk_gb = current_disk_gb
         if ram is not None and ram > 0:
             new_ram_gb += ram
-        if cpu is not None and cpu > 0:
-            new_cpu += cpu
-        if disk is not None and disk > 0:
-            new_disk_gb += disk
-        ok, msg = validate_resources(new_ram_gb, new_cpu, new_disk_gb)
-        if not ok:
-            await ctx.send(embed=create_error_embed("Insufficient Host Resources", msg))
-            return
-        if ram is not None and ram > 0:
             ram_mb = new_ram_gb * 1024
             await execute_lxc(vps_id, f"config set {vps_id} limits.memory {ram_mb}MB", node_id=node_id)
             changes.append(f"RAM: +{ram}GB (New total: {new_ram_gb}GB)")
         if cpu is not None and cpu > 0:
-            new_cpu_val = new_cpu
-            await execute_lxc(vps_id, f"config set {vps_id} limits.cpu {new_cpu_val}", node_id=node_id)
-            changes.append(f"CPU: +{cpu} cores (New total: {new_cpu_val} cores)")
+            new_cpu += cpu
+            await execute_lxc(vps_id, f"config set {vps_id} limits.cpu {new_cpu}", node_id=node_id)
+            changes.append(f"CPU: +{cpu} cores (New total: {new_cpu} cores)")
         if disk is not None and disk > 0:
+            new_disk_gb += disk
             await execute_lxc(vps_id, f"config device set {vps_id} root size={new_disk_gb}GB", node_id=node_id)
             changes.append(f"Disk: +{disk}GB (New total: {new_disk_gb}GB)")
         found_vps['ram'] = f"{new_ram_gb}GB"
@@ -3231,7 +3823,7 @@ async def system_status(ctx):
     add_field(embed, "🏥 System Health", health_status, False)
     
     # Footer with current time
-    embed.set_footer(text=f"Made by broken • System Status • Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+    embed.set_footer(text=f"Made by Hopingboyz • System Status • Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
                     icon_url=BOT_ICON_URL)
     
     await ctx.send(embed=embed)
@@ -3469,7 +4061,7 @@ async def user_info(ctx, user: discord.Member):
             inline=False
         )
 
-    embed.set_footer(text="Made by broken • User Resource Dashboard")
+    embed.set_footer(text="Made by Hopingboyz • User Resource Dashboard")
     embed.timestamp = ctx.message.created_at
 
     await ctx.send(embed=embed)
@@ -3623,7 +4215,7 @@ async def server_stats(ctx):
         inline=True
     )
 
-    embed.set_footer(text="Made by broken • Real-Time Monitoring")
+    embed.set_footer(text="Made by Hopingboyz • Real-Time Monitoring")
     embed.timestamp = ctx.message.created_at
 
     await ctx.send(embed=embed)
@@ -3665,7 +4257,7 @@ async def vps_info(ctx, container_name: str = None):
         for idx, chunk in enumerate(chunks, 1):
             embed = create_embed(f"🖥️ All VPS (Part {idx}/{len(chunks)})", f"Complete list of all VPS deployments with expiration status", 0x2ecc71)
             add_field(embed, "VPS Inventory", chunk, False)
-            embed.set_footer(text=f"Made by broken • VPS Information System")
+            embed.set_footer(text=f"Made by Hopingboyz • VPS Information System")
             await ctx.send(embed=embed)
     else:
         found_vps = None
@@ -3773,7 +4365,7 @@ async def vps_info(ctx, container_name: str = None):
         # OS information
         add_field(embed, "🐧 Operating System", f"`{found_vps.get('os_version', 'ubuntu:22.04')}`", True)
         
-        embed.set_footer(text=f"Made by broken • VPS Information System • Container: {container_name}")
+        embed.set_footer(text=f"Made by Hopingboyz • VPS Information System • Container: {container_name}")
         await ctx.send(embed=embed)
 
 @bot.command(name='restart-vps')
@@ -3824,34 +4416,38 @@ async def stop_all_vps(ctx):
             await interaction.response.defer()
             try:
                 stopped_count = 0
-                vms = list_vms()
-                for v in vms:
-                    name = v["name"]
-                    try:
+                nodes = get_nodes()
+                for node in nodes:
+                    if node['is_local']:
                         proc = await asyncio.create_subprocess_exec(
-                            "virsh", "-c", "qemu:///system", "destroy", name,
+                            LXC_CMD, "stop", "--all", "--force",
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE
                         )
-                        await proc.communicate()
-                        if proc.returncode == 0:
-                            stopped_count += 1
-                    except Exception:
-                        pass
-                for user_id, vps_list in vps_data.items():
-                    for vps in vps_list:
-                        if vps.get('status') == 'running':
-                            vps['status'] = 'stopped'
-                            vps['suspended'] = False
+                        stdout, stderr = await proc.communicate()
+                        if proc.returncode != 0:
+                            logger.error(f"Failed to stop all on local node: {stderr.decode()}")
+                            continue
+                    else:
+                        url = f"{node['url']}/api/execute"
+                        data = {"command": "lxc stop --all --force"}
+                        params = {"api_key": node["api_key"]}
+                        response = requests.post(url, json=data, params=params)
+                        if response.status_code != 200:
+                            logger.error(f"Failed to stop all on node {node['name']}")
+                            continue
+                    for user_id, vps_list in vps_data.items():
+                        for vps in vps_list:
+                            if vps.get('node_id') == node['id'] and vps.get('status') == 'running':
+                                vps['status'] = 'stopped'
+                                vps['suspended'] = False
+                                stopped_count += 1
                 save_vps_data()
-                embed = create_success_embed("All VMs Stopped", f"Successfully stopped {stopped_count} VM(s) on the host.")
+                embed = create_success_embed("All VPS Stopped", f"Successfully stopped {stopped_count} VPS across all nodes.")
                 await interaction.followup.send(embed=embed)
             except Exception as e:
-                embed = create_error_embed("Error", f"Error stopping VMs: {str(e)}")
+                embed = create_error_embed("Error", f"Error stopping VPS: {str(e)}")
                 await interaction.followup.send(embed=embed)
-
-
-
 
         @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
         async def cancel(self, interaction: discord.Interaction, item: discord.ui.Button):
@@ -3918,24 +4514,17 @@ async def resize_vps(ctx, container_name: str, ram: int = None, cpu: int = None,
         new_disk = int(found_vps['storage'].replace('GB', ''))
         if ram is not None and ram > 0:
             new_ram = ram
+            ram_mb = ram * 1024
+            await execute_lxc(container_name, f"config set {container_name} limits.memory {ram_mb}MB", node_id=node_id)
+            changes.append(f"RAM: {ram}GB")
         if cpu is not None and cpu > 0:
             new_cpu = cpu
+            await execute_lxc(container_name, f"config set {container_name} limits.cpu {cpu}", node_id=node_id)
+            changes.append(f"CPU: {cpu} cores")
         if disk is not None and disk > 0:
             new_disk = disk
-        ok, msg = validate_resources(new_ram, new_cpu, new_disk)
-        if not ok:
-            await ctx.send(embed=create_error_embed("Insufficient Host Resources", msg))
-            return
-        if ram is not None and ram > 0:
-            ram_mb = new_ram * 1024
-            await execute_lxc(container_name, f"config set {container_name} limits.memory {ram_mb}MB", node_id=node_id)
-            changes.append(f"RAM: {new_ram}GB")
-        if cpu is not None and cpu > 0:
-            await execute_lxc(container_name, f"config set {container_name} limits.cpu {new_cpu}", node_id=node_id)
-            changes.append(f"CPU: {new_cpu} cores")
-        if disk is not None and disk > 0:
-            await execute_lxc(container_name, f"config device set {container_name} root size={new_disk}GB", node_id=node_id)
-            changes.append(f"Disk: {new_disk}GB")
+            await execute_lxc(container_name, f"config device set {container_name} root size={disk}GB", node_id=node_id)
+            changes.append(f"Disk: {disk}GB")
         found_vps['ram'] = f"{new_ram}GB"
         found_vps['cpu'] = str(new_cpu)
         found_vps['storage'] = f"{new_disk}GB"
@@ -3963,7 +4552,7 @@ async def clone_vps(ctx, container_name: str, new_name: str = None):
         timestamp = datetime.now().strftime('%Y%m%d-%H%M%S')
         new_name = f"{BOT_NAME.lower()}-{container_name}-clone-{timestamp}"
     node_id = find_node_id_for_container(container_name)
-    await ctx.send(embed=create_info_embed("Cloning VM", f"Cloning VM `{container_name}` to `{new_name}`..."))
+    await ctx.send(embed=create_info_embed("Cloning VPS", f"Cloning VPS `{container_name}` to `{new_name}`..."))
     try:
         found_vps = None
         user_id = None
@@ -3976,15 +4565,13 @@ async def clone_vps(ctx, container_name: str, new_name: str = None):
             if found_vps:
                 break
         if not found_vps:
-            await ctx.send(embed=create_error_embed("VM Not Found", f"No VM found with name: `{container_name}`"))
+            await ctx.send(embed=create_error_embed("VPS Not Found", f"No VPS found with container name: `{container_name}`"))
             return
-        ram_gb = int(found_vps['ram'].replace('GB', ''))
-        cpu = int(found_vps['cpu'])
-        disk_gb = int(found_vps['storage'].replace('GB', ''))
-        result = await kvm_lib.kvm_clone(container_name, new_name, ram_gb, cpu, disk_gb, found_vps.get('os_version', DEFAULT_OS_KEY), generate_strong_password())
-        if not result.get("ok"):
-            await ctx.send(embed=create_error_embed("Clone Failed", result.get("error", "Unknown error")))
-            return
+        await execute_lxc(container_name, f"copy {container_name} {new_name}", node_id=node_id)
+        await apply_lxc_config(new_name, node_id)
+        await execute_lxc(new_name, f"start {new_name}", node_id=node_id)
+        await apply_internal_permissions(new_name, node_id)
+        await recreate_port_forwards(new_name)
         if user_id not in vps_data:
             vps_data[user_id] = []
         new_vps = found_vps.copy()
@@ -3996,18 +4583,14 @@ async def clone_vps(ctx, container_name: str, new_name: str = None):
         new_vps['created_at'] = datetime.now().isoformat()
         new_vps['shared_with'] = []
         new_vps['id'] = None
-        new_vps['ip'] = result.get("ip")
-        new_vps['ssh_key'] = result.get("ssh_key")
-        new_vps['root_password'] = result.get("password")
         vps_data[user_id].append(new_vps)
         save_vps_data()
-        embed = create_success_embed("VM Cloned", f"Successfully cloned VM `{container_name}` to `{new_name}`")
-        add_field(embed, "New VM Details", f"**RAM:** {new_vps['ram']}\n**CPU:** {new_vps['cpu']} Cores\n**Storage:** {new_vps['storage']}", False)
+        embed = create_success_embed("VPS Cloned", f"Successfully cloned VPS `{container_name}` to `{new_name}`")
+        add_field(embed, "New VPS Details", f"**RAM:** {new_vps['ram']}\n**CPU:** {new_vps['cpu']} Cores\n**Storage:** {new_vps['storage']}", False)
+        add_field(embed, "Features", "Nesting, Privileged, FUSE, Kernel Modules (Docker Ready), Unprivileged Ports from 0", False)
         await ctx.send(embed=embed)
     except Exception as e:
         await ctx.send(embed=create_error_embed("Clone Failed", f"Error: {str(e)}"))
-
-
 
 @bot.command(name='migrate-vps')
 @is_admin()
@@ -4017,23 +4600,28 @@ async def migrate_vps(ctx, container_name: str, target_node_id: int):
     if not target_node:
         await ctx.send(embed=create_error_embed("Invalid Node", "Target node not found."))
         return
-    await ctx.send(embed=create_info_embed("Migrating VM", f"Moving VM `{container_name}` to node {target_node['name']}..."))
+    await ctx.send(embed=create_info_embed("Migrating VPS", f"Migrating VPS `{container_name}` to node {target_node['name']}..."))
     try:
-        # KVM live migration requires shared storage; on a single host this is a logical move.
-        await stop_vm(container_name, force=True)
+        await execute_lxc(container_name, f"stop {container_name}", node_id=node_id)
+        temp_name = f"{BOT_NAME.lower()}-{container_name}-temp-{int(time.time())}"
+        await execute_lxc(container_name, f"copy {container_name} {temp_name} -s {DEFAULT_STORAGE_POOL}", node_id=target_node_id)
+        await execute_lxc(container_name, f"delete {container_name} --force", node_id=node_id)
+        await execute_lxc(temp_name, f"rename {temp_name} {container_name}", node_id=target_node_id)
+        await apply_lxc_config(container_name, target_node_id)
+        await execute_lxc(container_name, f"start {container_name}", node_id=target_node_id)
+        await apply_internal_permissions(container_name, target_node_id)
+        await recreate_port_forwards(container_name)
         for user_id, vps_list in vps_data.items():
             for vps in vps_list:
                 if vps['container_name'] == container_name:
                     vps['node_id'] = target_node_id
-                    vps['status'] = 'stopped'
+                    vps['status'] = 'running'
                     vps['suspended'] = False
                     save_vps_data()
                     break
-        await ctx.send(embed=create_success_embed("VM Migrated", f"VM `{container_name}` moved to node {target_node['name']} (stopped). Start it with !manage."))
+        await ctx.send(embed=create_success_embed("VPS Migrated", f"Successfully migrated VPS `{container_name}` to node {target_node['name']}"))
     except Exception as e:
         await ctx.send(embed=create_error_embed("Migration Failed", f"Error: {str(e)}"))
-
-
 
 @bot.command(name='vps-stats')
 @is_admin()
@@ -4100,23 +4688,31 @@ async def node_check(ctx, node_id: int):
 @is_admin()
 async def vps_network(ctx, container_name: str, action: str, value: str = None):
     node_id = find_node_id_for_container(container_name)
-    if action.lower() not in ["list"]:
-        await ctx.send(embed=create_error_embed("Invalid Action", f"Use: `{PREFIX}vps-network <vm> list` (KVM NAT networking; use `!ports` for external access)"))
+    if action.lower() not in ["list", "add", "remove", "limit"]:
+        await ctx.send(embed=create_error_embed("Invalid Action", f"Use: `{PREFIX}vps-network <container> <list|add|remove|limit> [value]`"))
         return
     try:
-        ip = await vm_ip(container_name)
-        embed = create_embed(f"🌐 Network Interfaces - {container_name}", "VM network configuration (libvirt default NAT)", 0x1a1a1a)
-        if ip:
-            add_field(embed, "eth0 (NAT)", f"`{ip}` (DHCP via libvirt default network)", False)
-            add_field(embed, "SSH", f"`ssh root@{ip}`", False)
-            add_field(embed, "External access", "VM is on the libvirt NAT network, not directly reachable from outside the host. Use `!ports add <vm_number> 22` to expose SSH via a host port.", False)
+        if action.lower() == "list":
+            output = await execute_lxc(container_name, f"exec {container_name} -- ip addr", node_id=node_id)
+            if len(output) > 1000:
+                output = output[:1000] + "\n... (truncated)"
+            embed = create_embed(f"🌐 Network Interfaces - {container_name}", "Network configuration", 0x1a1a1a)
+            add_field(embed, "Interfaces", f"```\n{output}\n```", False)
+            await ctx.send(embed=embed)
+        elif action.lower() == "limit" and value:
+            await execute_lxc(container_name, f"config device set {container_name} eth0 limits.egress {value}", node_id=node_id)
+            await execute_lxc(container_name, f"config device set {container_name} eth0 limits.ingress {value}", node_id=node_id)
+            await ctx.send(embed=create_success_embed("Network Limited", f"Set network limit to {value} for `{container_name}`"))
+        elif action.lower() == "add" and value:
+            await execute_lxc(container_name, f"config device add {container_name} eth1 nic nictype=bridged parent={value}", node_id=node_id)
+            await ctx.send(embed=create_success_embed("Network Added", f"Added network interface to VPS `{container_name}` with bridge `{value}`"))
+        elif action.lower() == "remove" and value:
+            await execute_lxc(container_name, f"config device remove {container_name} {value}", node_id=node_id)
+            await ctx.send(embed=create_success_embed("Network Removed", f"Removed network interface `{value}` from VPS `{container_name}`"))
         else:
-            add_field(embed, "eth0 (NAT)", "No DHCP lease yet (VM may still be booting)", False)
-        await ctx.send(embed=embed)
+            await ctx.send(embed=create_error_embed("Invalid Parameters", "Please provide valid parameters for the action"))
     except Exception as e:
         await ctx.send(embed=create_error_embed("Network Management Failed", f"Error: {str(e)}"))
-
-
 
 @bot.command(name='vps-processes')
 @is_admin()
@@ -4124,9 +4720,7 @@ async def vps_processes(ctx, container_name: str):
     node_id = find_node_id_for_container(container_name)
     await ctx.send(embed=create_info_embed("Gathering Processes", f"Listing processes in VPS `{container_name}`..."))
     try:
-        rc, output, err = await ssh_exec(container_name, "ps aux", timeout=120)
-        if rc != 0:
-            raise Exception(err.strip() or "ps aux failed")
+        output = await execute_lxc(container_name, f"exec {container_name} -- ps aux", node_id=node_id)
         if len(output) > 1000:
             output = output[:1000] + "\n... (truncated)"
         embed = create_embed(f"⚙️ Processes - {container_name}", "Running processes", 0x1a1a1a)
@@ -4141,9 +4735,7 @@ async def vps_logs(ctx, container_name: str, lines: int = 50):
     node_id = find_node_id_for_container(container_name)
     await ctx.send(embed=create_info_embed("Gathering Logs", f"Fetching last {lines} lines from VPS `{container_name}`..."))
     try:
-        rc, output, err = await ssh_exec(container_name, f"journalctl -n {lines}", timeout=120)
-        if rc != 0:
-            raise Exception(err.strip() or "journalctl failed")
+        output = await execute_lxc(container_name, f"exec {container_name} -- journalctl -n {lines}", node_id=node_id)
         if len(output) > 1000:
             output = output[:1000] + "\n... (truncated)"
         embed = create_embed(f"📋 Logs - {container_name}", f"Last {lines} log lines", 0x1a1a1a)
@@ -4190,7 +4782,7 @@ async def vps_password(ctx, container_name: str = None):
             embed = create_embed(f"🔐 VPS Root Passwords (Part {idx}/{len(chunks)})", "Root passwords for all VPS", 0xff6b6b)
             add_field(embed, "Passwords", chunk, False)
             add_field(embed, "⚠️ Security Notice", "These passwords are sensitive. Do not share them publicly.", False)
-            embed.set_footer(text=f"Made by broken • Password Management")
+            embed.set_footer(text=f"Made by Hopingboyz • Password Management")
             await ctx.send(embed=embed)
     else:
         # Show password for specific VPS
@@ -4219,7 +4811,7 @@ async def vps_password(ctx, container_name: str = None):
             add_field(embed, "🔐 Password", f"`{password}`", False)
             add_field(embed, "Usage", f"SSH as `root` with this password", False)
         
-        embed.set_footer(text=f"Made by broken • Password Information")
+        embed.set_footer(text=f"Made by Hopingboyz • Password Information")
         await ctx.send(embed=embed)
 
 @bot.command(name='suspend-vps')
@@ -4412,7 +5004,7 @@ async def resource_check(ctx):
 @is_admin()
 async def whitelist_vps(ctx, container_name: str, action: str):
     if action.lower() not in ['add', 'remove']:
-        await ctx.send(embed=create_error_embed("Invalid Action", f"Use: `{PREFIX}whitelist-vps <vm> <add|remove>`"))
+        await ctx.send(embed=create_error_embed("Invalid Action", f"Use: `{PREFIX}whitelist-vps <container> <add|remove>`"))
         return
     found = False
     for user_id, vps_list in vps_data.items():
@@ -4735,7 +5327,7 @@ async def quick_help(ctx):
     
     # Troubleshooting
     add_field(embed, "🔧 Common Issues", 
-        f"• Ports not working? Use `{PREFIX}repair-ports <vm>` (admin)\n"
+        f"• Ports not working? Use `{PREFIX}repair-ports <container>` (admin)\n"
         "• VPS suspended? Contact admin to unsuspend\n"
         "• Need more resources? Contact admin for upgrade\n"
         "• SSH not working? Try reinstall with different OS", False)
@@ -4746,9 +5338,9 @@ async def quick_help(ctx):
             f"• `{PREFIX}userinfo @user` - Check user details\n"
             f"• `{PREFIX}node list` - List all nodes\n"
             f"• `{PREFIX}serverstats` - System overview\n"
-            f"• `{PREFIX}suspend-vps <vm> <reason>` - Suspend VPS", False)
+            f"• `{PREFIX}suspend-vps <container> <reason>` - Suspend VPS", False)
     
-    embed.set_footer(text=f"Made by broken • Use {PREFIX}help for complete command list")
+    embed.set_footer(text=f"Made by Hopingboyz • Use {PREFIX}help for complete command list")
     await ctx.send(embed=embed)
 
 @bot.command(name='help-search')
@@ -4803,7 +5395,7 @@ async def help_search(ctx, *, search_term: str = None):
     if len(matches) > 15:
         add_field(embed, "Note", f"Showing 15 of {len(matches)} matches. Try a more specific search.", False)
     
-    embed.set_footer(text=f"Made by broken • Use {PREFIX}help for complete list")
+    embed.set_footer(text=f"Made by Hopingboyz • Use {PREFIX}help for complete list")
     await ctx.send(embed=embed)    
 
 @bot.command(name='node')
@@ -5287,7 +5879,7 @@ class HelpView(discord.ui.View):
                     (f"{PREFIX}node regen-key <id>", "Regenerate API key for Dynamic node (Admin only)"),
                     (f"{PREFIX}node delete <id>", "Delete a node (Admin only)"),
                     (f"{PREFIX}node migrate <from> <to>", "Migrate VPS between nodes (Admin only)"),
-                    (f"{PREFIX}kvm-list [node_id]", "List VMs on node (Admin only)")
+                    (f"{PREFIX}lxc-list [node_id]", "List LXC containers on node (Admin only)")
                 ],
                 "admin_only": True
             },
@@ -5303,7 +5895,7 @@ class HelpView(discord.ui.View):
             "admin": {
                 "name": "🛡️ Admin Commands",
                 "commands": [
-                    (f"{PREFIX}kvm-list", "List all VMs"),
+                    (f"{PREFIX}lxc-list", "List all LXC containers"),
                     (f"{PREFIX}create <ram_gb> <cpu_cores> <disk_gb> @user [expiry_days]", "Create VPS with OS selection (optional expiry in days)"),
                     (f"{PREFIX}delete-vps @user <vps-id> [reason]", "Delete user's VPS by ID"),
                     (f"{PREFIX}add-resources <vps-id> [ram] [cpu] [disk]", "Add resources to VPS"),
@@ -5730,10 +6322,16 @@ async def _do_free_deploy(ctx, user: discord.Member, os_version: str, node_id: i
         global_vps_id = max_id + 1
         conn.close()
         container_name = f"{sanitized}-vps-{global_vps_id}"
+        await execute_lxc(container_name, f"init {os_version} {container_name} -s {DEFAULT_STORAGE_POOL} -c security.privileged=true", node_id=node_id)
+        await execute_lxc(container_name, f"config set {container_name} limits.memory {ram_mb}MB", node_id=node_id)
+        await execute_lxc(container_name, f"config set {container_name} limits.cpu {DEPLOY_CPU}", node_id=node_id)
+        await execute_lxc(container_name, f"config device set {container_name} root size={DEPLOY_DISK}GB", node_id=node_id)
+        await apply_lxc_config(container_name, node_id)
+        await execute_lxc(container_name, f"start {container_name}", node_id=node_id)
+        await apply_internal_permissions(container_name, node_id)
+
         root_password = generate_strong_password()
-        result = await provision_vm(container_name, DEPLOY_RAM, DEPLOY_CPU, DEPLOY_DISK, os_version, root_password)
-        if not result.get("ok"):
-            raise Exception(result.get("error", "Deploy failed"))
+        await configure_ssh(container_name, node_id, root_password)
 
         config_str = f"{DEPLOY_RAM}GB RAM / {DEPLOY_CPU} CPU / {DEPLOY_DISK}GB Disk"
         expiration_date = (datetime.now() + timedelta(days=DEFAULT_VPS_EXPIRATION_DAYS)).isoformat()
@@ -5758,8 +6356,6 @@ async def _do_free_deploy(ctx, user: discord.Member, os_version: str, node_id: i
             "shared_with": [],
             "expiration_date": expiration_date,
             "root_password": root_password,
-            "ip": result.get("ip"),
-            "ssh_key": result.get("ssh_key"),
             "pinggy_host": pinggy_host,
             "pinggy_port": pinggy_port,
         }
@@ -5780,7 +6376,6 @@ async def _do_free_deploy(ctx, user: discord.Member, os_version: str, node_id: i
         dm_embed = create_success_embed("🎉 VPS Deployed!", "Your free VPS is ready!")
         dm_embed.add_field(name="📊 Details", value=(
             f"**Container:** `{container_name}`\n"
-            f"**IP:** `{ip}`\n"
             f"**OS:** {os_version}\n"
             f"**Config:** {config_str}\n"
             f"**Expires:** {(datetime.now() + timedelta(days=DEFAULT_VPS_EXPIRATION_DAYS)).strftime('%Y-%m-%d')}"
