@@ -6,14 +6,14 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-echo "[1/7] Updating system packages..."
+echo "[1/8] Updating system packages..."
 apt update
 apt upgrade -y
 
-echo "[2/7] Installing required packages..."
+echo "[2/8] Installing required packages..."
 apt install -y python3 python3-pip python3-venv git nano curl
 
-echo "[3/7] Installing Python dependencies..."
+echo "[3/8] Installing Python dependencies..."
 mkdir -p /root/test
 cd /root/test
 python3 -m venv /root/test/venv
@@ -58,7 +58,79 @@ EOF
     systemctl enable --now incus
 }
 
-echo "[4/7] Select container engine:"
+echo "[4/8] Creating and configuring /root/test/.env..."
+/root/test/venv/bin/python - <<'PY'
+from dotenv import dotenv_values, set_key
+import os
+
+path = "/root/test/.env"
+defaults = {
+    "BOT_NAME": "PapiaGamerz VMS",
+    "PREFIX": "!",
+    "YOUR_SERVER_IP": "",
+    "MAIN_ADMIN_ID": "1210291131301101618",
+    "VPS_USER_ROLE_ID": "1210291131301101618",
+    "DEFAULT_STORAGE_POOL": "default",
+    "HOST_MOTD": "",
+    "BOT_VERSION": "8.0-PRO",
+    "BOT_DEVELOPER": "PapiaGamerz",
+    "BOT_THUMBNAIL_URL": "https://i.imgur.com/Tv3clt0.jpeg",
+    "BOT_ICON_URL": "https://i.imgur.com/Tv3clt0.jpeg",
+    "DEFAULT_VPS_EXPIRATION_DAYS": "30",
+    "EXPIRATION_WARNING_DAYS": "1",
+    "DEPLOY_ROLE_ID": "0",
+    "DEPLOY_RAM": "16",
+    "DEPLOY_CPU": "3",
+    "DEPLOY_DISK": "80",
+    "VPS_DEPLOY_LIMIT": "2",
+    "DEPLOY_LIMIT": "2",
+    "DEPLOY_SLOT": "0",
+    "CRYPTO_CPU_THRESHOLD": "70",
+    "CRYPTO_RAM_THRESHOLD": "70",
+    "WEBHOOK_URL": "",
+}
+current = dotenv_values(path)
+for key, value in defaults.items():
+    if key not in current:
+        set_key(path, key, value, quote_mode="always")
+os.chmod(path, 0o600)
+print("Created defaults for all supported settings; existing .env values were left unchanged.")
+PY
+
+if ! /root/test/venv/bin/python -c 'from dotenv import dotenv_values; import sys; sys.exit(0 if dotenv_values("/root/test/.env").get("DISCORD_TOKEN") else 1)'; then
+    read -rsp "Discord bot token: " DISCORD_TOKEN
+    printf '\n'
+    if [ -z "$DISCORD_TOKEN" ]; then
+        echo "A Discord bot token is required."
+        exit 1
+    fi
+    export DISCORD_TOKEN
+    /root/test/venv/bin/python - <<'PY'
+import os
+from dotenv import set_key
+set_key("/root/test/.env", "DISCORD_TOKEN", os.environ["DISCORD_TOKEN"], quote_mode="always")
+os.chmod("/root/test/.env", 0o600)
+PY
+    unset DISCORD_TOKEN
+fi
+
+read -rsp "Discord webhook URL (optional; leave blank to keep current): " WEBHOOK_URL
+printf '\n'
+if [ -n "$WEBHOOK_URL" ]; then
+    export WEBHOOK_URL
+    /root/test/venv/bin/python - <<'PY'
+import os
+from dotenv import set_key
+set_key("/root/test/.env", "WEBHOOK_URL", os.environ["WEBHOOK_URL"], quote_mode="always")
+os.chmod("/root/test/.env", 0o600)
+PY
+    unset WEBHOOK_URL
+fi
+
+echo "Edit any additional settings in /root/test/.env now."
+nano /root/test/.env
+
+echo "[5/8] Select container engine:"
 echo "1) Incus"
 echo "2) LXD (Snap)"
 echo "3) Skip"
@@ -89,34 +161,13 @@ case "$ENGINE" in
         ;;
 esac
 
-echo "[5/7] Checking bot files..."
+echo "[6/8] Checking bot files..."
 if [ ! -f /root/test/bot.py ]; then
     echo "bot.py was not found in /root/test. Upload it and run this installer again."
     exit 1
 fi
 
-echo "[6/7] Configure bot credentials."
-read -rsp "Discord bot token: " DISCORD_TOKEN
-printf '\n'
-if [ -z "$DISCORD_TOKEN" ]; then
-    echo "A Discord bot token is required."
-    exit 1
-fi
-read -rsp "Discord webhook URL (optional, press Enter to skip): " WEBHOOK_URL
-printf '\n'
-export DISCORD_TOKEN WEBHOOK_URL
-python3 - <<'PY'
-import os
-from dotenv import set_key
-
-path = "/root/test/.env"
-set_key(path, "DISCORD_TOKEN", os.environ["DISCORD_TOKEN"], quote_mode="always")
-set_key(path, "WEBHOOK_URL", os.environ["WEBHOOK_URL"], quote_mode="always")
-os.chmod(path, 0o600)
-PY
-unset DISCORD_TOKEN WEBHOOK_URL
-
-echo "[7/7] Installing and starting systemd service..."
+echo "[8/8] Installing and starting systemd service..."
 cat > /etc/systemd/system/bot.service <<'EOF'
 [Unit]
 Description=VPS Discord Bot
