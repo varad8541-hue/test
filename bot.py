@@ -554,6 +554,7 @@ bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 resource_monitor_active = True
 CRYPTO_CPU_THRESHOLD = float(os.getenv("CRYPTO_CPU_THRESHOLD", "70"))
 CRYPTO_RAM_THRESHOLD = float(os.getenv("CRYPTO_RAM_THRESHOLD", "70"))
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 
 # ═══════════════════════════════════════════════════════════════════════════
 # MODERN UI/UX SYSTEM - Beautiful Discord Embeds
@@ -1168,6 +1169,27 @@ def check_vps_expiration():
     except Exception as e:
         logger.error(f"Error in VPS expiration check: {e}")
 
+def send_resource_webhook(container: str, user_id: str, cpu: float, ram: float, reason: str):
+    """Send automatic suspension alerts to the configured Discord webhook."""
+    if not WEBHOOK_URL:
+        return
+    try:
+        response = requests.post(
+            WEBHOOK_URL,
+            json={
+                "content": (
+                    f"VPS auto-suspended: `{container}` (owner <@{user_id}>)\n"
+                    f"CPU: {cpu:.1f}% | RAM: {ram:.1f}%\nReason: {reason}"
+                ),
+                "allowed_mentions": {"parse": []},
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+    except Exception as webhook_error:
+        logger.error(f"Failed to send resource alert webhook: {webhook_error}")
+
+
 def resource_monitor():
     global resource_monitor_active
     last_expiration_check = time.time()
@@ -1219,6 +1241,7 @@ def resource_monitor():
                         })
                         save_vps_data_immediate()
                         logger.warning(f"Suspended {container}: {reason}")
+                        send_resource_webhook(container, user_id, cpu, ram, reason)
                         try:
                             owner = asyncio.run(bot.fetch_user(int(user_id)))
                             notice = create_warning_embed(
